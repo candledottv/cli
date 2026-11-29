@@ -1,8 +1,8 @@
 # Candle CLI
 
-Your wallets and agent tools, one command away.
+Candle is the onchain terminal and launchpad your coding agent can drive. This is its command line.
 
-[Agent Kit](https://github.com/candledottv/agent-kit) · **CLI** · TUI (in development)
+[Harness](https://github.com/candledottv/harness) · **CLI** · [Agentic](https://github.com/candledottv/agentic) · [TUI](https://github.com/candledottv/tui) · [Homebrew](https://github.com/candledottv/homebrew-tap)
 
 [![Release](https://img.shields.io/github/v/release/candledottv/cli?filter=cli-v*&label=candle&color=111113)](https://github.com/candledottv/cli/releases/latest)
 [![Docs](https://img.shields.io/badge/docs-docs.candle.tv-111113)](https://docs.candle.tv/developers/cli)
@@ -48,7 +48,7 @@ setup opens a browser page to authorize this device and stores an API key in you
 vault is optional.
 
 Want to try market data first, with no account?
-[Try a market read with Agent Kit](https://github.com/candledottv/agent-kit#try-a-market-read-no-account-required).
+[Try a market read with Agentic](https://github.com/candledottv/agentic#try-it-with-no-account).
 
 <details>
 <summary>Transcript of the recorded local session (Demo data)</summary>
@@ -122,7 +122,7 @@ the wallet. Funding, transfers and sweeping back to your vault are separate comm
 `candle mcp` runs the Candle MCP server inside the CLI, using the key it stores, so no key sits in
 a client config file. `candle mcp --print-config` prints the client block for this install.
 The MCP server is a bundled part of the CLI. To connect an agent without installing the CLI, use
-[Agent Kit](https://github.com/candledottv/agent-kit).
+[Candle Agentic](https://github.com/candledottv/agentic).
 
 Through a direct MCP connection, authorized writes run without a local prompt. The preview
 `candle core mcp` route turns live money writes into approval cards instead.

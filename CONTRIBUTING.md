@@ -4,7 +4,7 @@ This repository is a **read-only mirror**. A sync generates it from Candle's own
 request opened here cannot be merged: the next sync would overwrite it.
 
 `packages/mcp` is here because the CLI bundles the MCP server (`candle mcp`). To connect an agent
-or an application without the CLI, use [Candle Agent Kit](https://github.com/candledottv/agent-kit).
+or an application without the CLI, use [Candle Agentic](https://github.com/candledottv/agentic).
 
 ## How to help
 
@@ -12,7 +12,7 @@ or an application without the CLI, use [Candle Agent Kit](https://github.com/can
   are read. Include the CLI version (`candle --version`), how you installed it, your operating
   system, the command you ran and what it printed. Remove API keys, device codes and recovery
   phrases before you post.
-- **MCP server and SDK problems** belong in [candledottv/agent-kit](https://github.com/candledottv/agent-kit/issues).
+- **MCP server and SDK problems** belong in [candledottv/agentic](https://github.com/candledottv/agentic/issues).
 - **Prose documentation** lives at [docs.candle.tv](https://docs.candle.tv).
 
 ## Security
