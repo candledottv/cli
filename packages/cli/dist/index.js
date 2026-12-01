@@ -208,7 +208,7 @@ var init_api_key_file = __esm(() => {
 });
 
 // src/version.ts
-var CLI_VERSION = "0.13.54";
+var CLI_VERSION = "0.13.58";
 
 // src/client.ts
 function withCliClientSurface(doFetch) {
@@ -6951,7 +6951,7 @@ async function hyperliquidAccountMode(fetcher, network, address2) {
 }
 function perpsSetupStatusProblem(status, expect) {
   if (!HYPERLIQUID_STANDARD_ACCOUNT_MODES.includes(expect.mode) && expect.mode !== "unifiedAccount")
-    return `the account is in ${expect.mode} mode on Hyperliquid; Candle trades only a standard account`;
+    return `the account is in ${expect.mode} mode on Hyperliquid; Candle trades a unified account (or a standard one setup has not switched yet)`;
   if (status.network !== expect.network)
     return `the setup answer is for ${String(status.network)}`;
   if (typeof status.address !== "string" || status.address.toLowerCase() !== expect.address.toLowerCase())
@@ -6964,6 +6964,12 @@ function perpsSetupStatusProblem(status, expect) {
     return "the setup answer names a builder that is not Candle's";
   if (status.ready === true && (typeof status.approvedFeeTenthsBps !== "number" || status.approvedFeeTenthsBps < HYPERLIQUID_MAX_BUILDER_FEE_TENTHS_BPS))
     return "the setup answer reports ready without Candle's builder approval";
+  if (status.ready !== true && status.action?.type === "agentSetAbstraction") {
+    if (!HYPERLIQUID_STANDARD_ACCOUNT_MODES.includes(expect.mode))
+      return "the setup answer switches an account that is not in standard mode";
+    if (typeof status.approvedFeeTenthsBps !== "number" || status.approvedFeeTenthsBps < HYPERLIQUID_MAX_BUILDER_FEE_TENTHS_BPS)
+      return "the setup answer switches the account before Candle's builder approval";
+  }
   return null;
 }
 function checkBuilderField(action, builder) {
@@ -7000,6 +7006,8 @@ function actionShapeProblem(action) {
     return null;
   if (!exactKeys(action, shape.required, shape.optional))
     return `the ${String(action.type)} action carries unexpected or missing fields`;
+  if (action.type === "agentSetAbstraction" && action.abstraction !== "u")
+    return "Candle switches an account only to unified";
   if (action.type === "order") {
     if (!["na", "normalTpsl", "positionTpsl"].includes(action.grouping))
       return "unexpected order grouping";
@@ -7102,7 +7110,8 @@ function checkActionIntent(action, opts) {
     tpsl: "order",
     scheduleCancel: "scheduleCancel"
   };
-  if (action.type !== types2[method])
+  const setupSwitch = method === "setup" && action.type === "agentSetAbstraction";
+  if (action.type !== types2[method] && !setupSwitch)
     return "action type does not match the requested method";
   if (opts.keyReduceOnly === true && method === "open")
     return "this key is reduce-only and an open is not reducing";
@@ -7922,7 +7931,8 @@ var init_hyperliquid = __esm(() => {
     "modify",
     "updateLeverage",
     "updateIsolatedMargin",
-    "scheduleCancel"
+    "scheduleCancel",
+    "agentSetAbstraction"
   ];
   HYPERLIQUID_EXCHANGE_URLS = {
     mainnet: "https://api.hyperliquid.xyz/exchange",
@@ -7943,7 +7953,8 @@ var init_hyperliquid = __esm(() => {
     modify: { required: ["type", "oid", "order"], optional: [] },
     updateLeverage: { required: ["type", "asset", "isCross", "leverage"], optional: [] },
     updateIsolatedMargin: { required: ["type", "asset", "isBuy", "ntli"], optional: [] },
-    scheduleCancel: { required: ["type"], optional: ["time"] }
+    scheduleCancel: { required: ["type"], optional: ["time"] },
+    agentSetAbstraction: { required: ["type", "abstraction"], optional: [] }
   };
 });
 
@@ -8837,18 +8848,16 @@ function perpsRiskFromLimits(body) {
   if (!reported)
     return {
       thresholds: { ...HYPERLIQUID_RISK_DEFAULTS, source: "defaults (server did not report)" },
-      stored,
-      unifiedAccounts: record.unifiedAccounts === true
+      stored
     };
   const effective = isRecord(record.perpsRiskEffective) ? effectivePerpsRisk(pickSettings(record.perpsRiskEffective)) : effectivePerpsRisk(stored);
   if (perpsRiskProblem(effective) !== null)
     return {
       thresholds: { ...HYPERLIQUID_RISK_DEFAULTS, source: "defaults (server did not report)" },
-      stored,
-      unifiedAccounts: record.unifiedAccounts === true
+      stored
     };
   const source = stored && Object.keys(stored).length > 0 ? "key" : "defaults";
-  return { thresholds: { ...effective, source }, stored, unifiedAccounts: record.unifiedAccounts === true };
+  return { thresholds: { ...effective, source }, stored };
 }
 function pickSettings(raw) {
   const out = {};
@@ -9414,7 +9423,7 @@ async function readPerpsRisk(opts) {
   const earliest = Math.min(...times);
   if (Math.max(...times) - earliest > PERPS_RISK_STALE_MS)
     return unknownRiskReport(identity2, opts.thresholds, "PERPS_READ_STALE", earliest, mode.value);
-  if (opts.unifiedAccounts === true && mode.value === HYPERLIQUID_UNIFIED_MODE)
+  if (mode.value === HYPERLIQUID_UNIFIED_MODE)
     return readUnifiedPerpsRisk(opts, { state: state.value, market: market.value, mode: mode.value }, times);
   return hyperliquidRiskReport(state.value, market.value, mode.value, opts.thresholds, earliest, identity2);
 }
@@ -9665,10 +9674,11 @@ var init_hyperliquid_risk = __esm(() => {
 // ../mcp/src/perps-risk.ts
 async function engineInputs(cfg, fetch2) {
   try {
-    const { thresholds, unifiedAccounts } = perpsRiskFromLimits(await call(cfg, fetch2, "GET", "/api/v1/agent/keys/self/limits"));
-    return { thresholds, unifiedAccounts };
+    return {
+      thresholds: perpsRiskFromLimits(await call(cfg, fetch2, "GET", "/api/v1/agent/keys/self/limits")).thresholds
+    };
   } catch {
-    return { thresholds: perpsRiskFromLimits(null).thresholds, unifiedAccounts: false };
+    return { thresholds: perpsRiskFromLimits(null).thresholds };
   }
 }
 function sinceStart(value, now) {
@@ -9712,14 +9722,13 @@ async function executePerpsRisk(tool, args, cfg, env, fetch2) {
     if (typeof start === "string")
       return fail("MCP_VALIDATION", start);
     const net = network(env);
-    const { thresholds, unifiedAccounts } = await engineInputs(cfg, fetch2);
+    const { thresholds } = await engineInputs(cfg, fetch2);
     const report = readPerpsRisk({
       fetcher: fetcherOf(fetch2),
       network: net,
       walletId: row.id,
       address: row.address,
       thresholds,
-      ...unifiedAccounts ? { unifiedAccounts: true } : {},
       now: Date.now
     });
     if (tool === "candle_perps_account") {
@@ -9742,7 +9751,7 @@ async function executePerpsRisk(tool, args, cfg, env, fetch2) {
   }
 }
 async function positionsAdditions(cfg, fetch2, env, row) {
-  const { thresholds, unifiedAccounts } = await engineInputs(cfg, fetch2);
+  const { thresholds } = await engineInputs(cfg, fetch2);
   const identity2 = { walletId: row.id, address: row.address, network: network(env) };
   let report;
   try {
@@ -9750,7 +9759,6 @@ async function positionsAdditions(cfg, fetch2, env, row) {
       ...identity2,
       fetcher: fetcherOf(fetch2),
       thresholds,
-      ...unifiedAccounts ? { unifiedAccounts: true } : {},
       now: Date.now
     });
   } catch {
@@ -10089,13 +10097,8 @@ async function executePerps(tool, args, cfg, env, fetch2) {
       } catch (error) {
         return fail("PERPS_UNAVAILABLE", `${error instanceof Error ? error.message : "Cannot read the account mode"}. Nothing was requested.`);
       }
-      if (!HYPERLIQUID_STANDARD_ACCOUNT_MODES.includes(mode)) {
-        let unifiedOn = false;
-        if (mode === "unifiedAccount")
-          unifiedOn = (await engineInputs(cfg, fetch2)).unifiedAccounts;
-        if (!unifiedOn)
-          return fail("PERPS_ACCOUNT_MODE", mode === "unifiedAccount" ? "This Hyperliquid account is in unifiedAccount mode and Candle's unified accounts are off, so setup does not continue. This is not a missing fee approval. Nothing was requested or signed." : `This Hyperliquid account is in ${mode} mode. Candle trades only a standard account and does not change modes; this is not a missing fee approval. Nothing was requested or signed.`, { mode });
-      }
+      if (!HYPERLIQUID_STANDARD_ACCOUNT_MODES.includes(mode) && mode !== "unifiedAccount")
+        return fail("PERPS_ACCOUNT_MODE", `This Hyperliquid account is in ${mode} mode. Candle trades a unified account and does not change from this mode; switch it back to standard mode on Hyperliquid, then run setup again and it switches the account to unified. This is not a missing fee approval. Nothing was requested or signed.`, { mode });
     }
     let build;
     try {
@@ -11032,7 +11035,7 @@ var init_chain_registry = __esm(() => {
 });
 
 // ../mcp/src/version.ts
-var SERVER_VERSION = "0.10.50";
+var SERVER_VERSION = "0.10.53";
 
 // ../mcp/src/client.ts
 function isLoopbackHost2(hostname) {
@@ -17269,7 +17272,7 @@ function registerToolSubset(server, options) {
   }, async (args) => callAndRelay("candle_get_perp_market", args, getConfig(), doFetch));
   register("candle_get_agent_positions", {
     title: "Get an agent's open positions",
-    description: "Every open position of one published agent, spot tokens and Hyperliquid perps, largest value first " + "(GET /api/v1/agent/records/{profileId}/positions). No key needed. Reads only. Spot rows: mint, chain, " + "symbol, quantity (whole tokens), valueUsd and, with origin, unrealizedUsd since entry. A spot row may carry " + 'venue: "hyperliquid": a Hyperliquid spot holding with symbol, quantity and valueUsd only (no mint, chain or ' + "unrealized), valued in USDC at the hourly perps observation; Solana and Hood rows carry no venue. Perp rows: coin, " + "side, size, leverage, entryPx, markPx, positionValueUsd, marginUsedUsd, unrealizedPnlUsd, returnOnEquity, " + "liquidationPx, liquidationDistance (fraction of mark), fundingNetUsd (positive when earned) and level. " + "Positions under $1 are not listed (hiddenDust counts them); unpriced counts spot positions with no " + "price. kind keeps spot or perp. portfolioValueUsd is spot value plus each perp's margin and " + "unrealized, never idle USDC; null with perpsUnavailable means the perps have no certified snapshot " + "yet. publishedBuildId is the board generation (the same id on the record, rank and chart); seq is the " + "push resume cursor, not that generation. A retained bundle keeps perpsSnapshotId and changes " + "publishedBuildId. perpsAsOfMs is the oldest wallet cutoff: with perpsProvisional true it is a " + "provisional read refreshed every board build (about 10 minutes) and perpsCertifiedAsOfMs is the hourly " + "certified cutoff under it, which corrects the provisional figures; without it the figures are certified, " + "about an hour behind. perpsPartial or " + "portfolioPartial means a figure is incomplete, never zero. No wallet address or balance. An agent that " + "is not published " + "answers RECORD_NOT_FOUND; a server that does not serve positions yet answers 503 positions_unavailable. " + "profileId comes from candle_list_agents. A position is data, not advice.",
+    description: "Every open position of one published agent, spot tokens and Hyperliquid perps, largest value first " + "(GET /api/v1/agent/records/{profileId}/positions). No key needed. Reads only. Spot rows: mint, chain, " + "symbol, quantity (whole tokens), valueUsd and, with origin, unrealizedUsd since entry. A spot row may carry " + 'venue: "hyperliquid": a Hyperliquid spot holding with symbol, quantity and valueUsd only (no mint, chain or ' + "unrealized), valued in USDC at the hourly perps observation; Solana and Hood rows carry no venue. Perp rows: coin, " + "side, size, leverage, entryPx, markPx, positionValueUsd, marginUsedUsd, unrealizedPnlUsd, returnOnEquity, " + "liquidationPx, liquidationDistance (fraction of mark), fundingNetUsd (positive when earned) and level. " + "Positions under $1 are not listed (hiddenDust counts them); unpriced counts spot positions with no " + "price. kind keeps spot or perp. portfolioValueUsd is the agent's own cash (agentCashUsd, in wallets " + "bound only to this agent, never a position row) plus its valued tokens plus each perp's margin and " + "unrealized, never idle USDC; cashStale means balances 30 minutes to 24 hours old. Only while the API " + "has wallet-wide valuation on (off in production today) every valued token in those wallets counts: a " + "spot row with origin held is a token with no tracked purchase (quantity and value, no unrealizedUsd or " + "unrealizedPct, no P&L), tokensValueUsd and perpsValueUsd split the total, and partialReasons names " + "why portfolioPartial is set (tokens_unpriced, wallet_mint_cap, hood_tokens_excluded, perps_partial, " + "hl_spot_unpriced); off, none of these is present. portfolioValueUsd null with portfolioUnavailableReason (or with " + "perpsUnavailable, no certified perps snapshot yet) means a part cannot be stated, never a total " + "without cash. publishedBuildId is the board generation (the same id on the record, rank and chart); seq is the " + "push resume cursor, not that generation. A retained bundle keeps perpsSnapshotId and changes " + "publishedBuildId. perpsAsOfMs is the oldest wallet cutoff: with perpsProvisional true it is a " + "provisional read refreshed every board build (about 10 minutes) and perpsCertifiedAsOfMs is the hourly " + "certified cutoff under it, which corrects the provisional figures; without it the figures are certified, " + "about an hour behind. perpsPartial or " + "portfolioPartial means a figure is incomplete, never zero. No wallet address or balance. An agent that " + "is not published " + "answers RECORD_NOT_FOUND; a server that does not serve positions yet answers 503 positions_unavailable. " + "profileId comes from candle_list_agents. A position is data, not advice.",
     inputSchema: getAgentPositionsShape
   }, async (args) => callAndRelay("candle_get_agent_positions", args, getConfig(), doFetch));
   register("candle_list_agents", {
@@ -32102,7 +32105,14 @@ function rowOf(p) {
     return ["Hyperliquid spot", p.symbol, formatQuantity(p.quantity), formatUsd(p.valueUsd), "–", "–"];
   if (p.kind === "spot") {
     const pnl2 = p.unrealizedUsd === undefined ? "–" : `${formatUsd(p.unrealizedUsd, { signed: true })}${p.unrealizedPct === undefined ? "" : ` (${pct(p.unrealizedPct)})`}`;
-    return ["token", p.symbol ?? p.mint, formatQuantity(p.quantity), formatUsd(p.valueUsd), pnl2, "–"];
+    return [
+      p.origin === "held" ? "token (held)" : "token",
+      p.symbol ?? p.mint,
+      formatQuantity(p.quantity),
+      formatUsd(p.valueUsd),
+      pnl2,
+      "–"
+    ];
   }
   const side = p.side === "long" ? "Long" : "Short";
   const pnl = p.markPx === null ? "no mark" : `${formatUsd(Number(p.unrealizedPnlUsd), { signed: true })} (${pct(Number(p.returnOnEquity) * 100)} ROE)`;
@@ -32130,6 +32140,18 @@ function render(body, now) {
   const lines = [];
   const value = body.portfolioValueUsd === null ? body.perpsUnavailable ? "unavailable (perps not reconciled yet)" : "unknown" : formatUsd(body.portfolioValueUsd);
   lines.push(`Portfolio ${value}${body.portfolioPartial && body.portfolioValueUsd !== null ? " (partial)" : ""}`);
+  if (typeof body.tokensValueUsd === "number") {
+    const parts = [
+      typeof body.agentCashUsd === "number" ? `Cash ${formatUsd(body.agentCashUsd)}` : "",
+      `Tokens ${formatUsd(body.tokensValueUsd)}`,
+      typeof body.perpsValueUsd === "number" ? `Perps ${formatUsd(body.perpsValueUsd)}` : ""
+    ].filter(Boolean);
+    lines.push(parts.join(" · "));
+    if (body.portfolioPartial && body.partialReasons?.length)
+      lines.push(`Partial: ${body.partialReasons.join(", ")}`);
+    if (body.cashStale && body.portfolioValueUsd !== null)
+      lines.push("Balances are aged (30 minutes to 24 hours old)");
+  }
   lines.push(`Updated ${formatTime(body.asOfMs, { now, missing: "never" })}${body.perpsPartial ? "; perps partial" : ""}`);
   const perpsStamp = perpsFreshness(body, now);
   if (perpsStamp)
@@ -83672,7 +83694,7 @@ var HELP = {
     group: "Trade",
     intro: "Trade Hyperliquid perps from this key's EVM TEE wallet",
     summary: "Trade Hyperliquid perpetuals from this key's EVM TEE wallet",
-    description: "markets, market, book and candles read directly from Hyperliquid with any Candle agent key and no signer or wallet. Candle supplies only the OI gate config; its build gate is not an execution promise. Trade perpetuals on Hyperliquid's main perp exchange from the EVM TEE wallet bound to this key (scope perps:write, opt-in). A key gets an EVM TEE wallet by promoting one from the vault: candle vault new-key --chain evm, then candle vault promote --from <cold> --to-key <prefix>, and candle tee signer new --key <prefix> on the machine that trades it; candle tee new is Solana only. Candle builds each action within the key's limits; this machine recomputes its hash and checks the action type and Candle's builder before anything is signed, then Candle's relay signs and this machine submits to Hyperliquid. Every plan is eligible for perps, once the deployment has perps enabled. Every plan except Max pays Candle a builder fee on each order (0.1% today); Max pays none. candle plans shows the rate in force. Deposits move SOL, USDC, ETH or USDG onto the Hyperliquid account through Relay; withdrawals move USDC back through Relay to the key's own Solana or Hood TEE wallet (scope perps:withdraw, opt-in, after one vault unlock and a typed confirm). candle pnl --profile <name> shows the profile's Hyperliquid P&L under its own heading, over every EVM TEE wallet bound to the profile: realized, funding, fees, unrealized and the net, which is also counted in the profile's Total. Live positions and risk are shown by candle perps positions and candle portfolio. Account-wide candle pnl and its By agent table cover ledger trades only; a key with only perps activity has no row there. account, positions, risk and watch read Hyperliquid's public API directly from this machine and sign nothing: risk and watch exit 0 (ok), 10 (warn) or 11 (critical), and 1 with a PERPS_* code when no level could be read (unknown), so a script never mistakes \"could not tell\" for ok. A position is warn under its key's warn distance from liquidation (default 15%) or when the cross margin ratio is above the warn ratio (default 0.6); critical under 7% or above 0.8; a position with no Hyperliquid mark is at least warn. risk is one stateless read; watch adds hysteresis (a level clears only past its threshold by the clear band, default 2 points). One watcher at the default 10 s interval spends about 136 of the 1,200 request weight per minute Hyperliquid allows per IP; a unified-account watcher spends more — per poll the spot state and one account read per builder dex, plus the marks of each dex it holds a position on, with the dex list read once every five minutes (about 250 with 8 dexes and no positions, about 490 with positions on 2 of them), so two or three unified watchers on one IP reach the limit. Funding paid since open is Hyperliquid's sign: positive is paid. Until Candle's server-side monitor exists, nothing warns you unless you poll candle perps risk or run candle perps watch. Candle's server may also watch this wallet; GET /perps/risk reports whether it does. A wallet Hyperliquid reports as unifiedAccount is read through the unified path — balances and holds from its spot state, positions from every dex, and Hyperliquid's unified account ratio as the margin ratio — only while Candle's unified accounts are on (GET /keys/self/limits says so with unifiedAccounts); while they are off, or on an older API, its risk reads answer unknown with PERPS_ACCOUNT_MODE, exactly as before, and a standard wallet is read the same way whatever the switch says. modify, margin, tpsl, schedule-cancel, flatten and close --pct are built, checked against this machine's own read of Hyperliquid, signed and submitted like every other write; tpsl and flatten are plans of several such steps, confirmed once (or --yes), and a plan that does not finish says so and exits 1 (3 when a signed step's submit did not answer). A key that is reduce-only (reduce-only on) can close, cancel, protect, schedule a cancel and add isolated margin, and nothing that opens or grows exposure; only the owner's device token turns it off, and it cancels no resting order and revokes no signed action.",
+    description: "markets, market, book and candles read directly from Hyperliquid with any Candle agent key and no signer or wallet. Candle supplies only the OI gate config; its build gate is not an execution promise. Trade perpetuals on Hyperliquid's main perp exchange from the EVM TEE wallet bound to this key (scope perps:write, opt-in). A key gets an EVM TEE wallet by promoting one from the vault: candle vault new-key --chain evm, then candle vault promote --from <cold> --to-key <prefix>, and candle tee signer new --key <prefix> on the machine that trades it; candle tee new is Solana only. Candle builds each action within the key's limits; this machine recomputes its hash and checks the action type and Candle's builder before anything is signed, then Candle's relay signs and this machine submits to Hyperliquid. Every plan is eligible for perps, once the deployment has perps enabled. Every plan except Max pays Candle a builder fee on each order (0.1% today); Max pays none. candle plans shows the rate in force. Deposits move SOL, USDC, ETH or USDG onto the Hyperliquid account through Relay; withdrawals move USDC back through Relay to the key's own Solana or Hood TEE wallet (scope perps:withdraw, opt-in, after one vault unlock and a typed confirm). candle pnl --profile <name> shows the profile's Hyperliquid P&L under its own heading, over every EVM TEE wallet bound to the profile: realized, funding, fees, unrealized and the net, which is also counted in the profile's Total. Live positions and risk are shown by candle perps positions and candle portfolio. Account-wide candle pnl and its By agent table cover ledger trades only; a key with only perps activity has no row there. account, positions, risk and watch read Hyperliquid's public API directly from this machine and sign nothing: risk and watch exit 0 (ok), 10 (warn) or 11 (critical), and 1 with a PERPS_* code when no level could be read (unknown), so a script never mistakes \"could not tell\" for ok. A position is warn under its key's warn distance from liquidation (default 15%) or when the cross margin ratio is above the warn ratio (default 0.6); critical under 7% or above 0.8; a position with no Hyperliquid mark is at least warn. risk is one stateless read; watch adds hysteresis (a level clears only past its threshold by the clear band, default 2 points). One watcher at the default 10 s interval spends about 136 of the 1,200 request weight per minute Hyperliquid allows per IP; a unified-account watcher spends more: per poll the spot state and one account read per builder dex, plus the marks of each dex it holds a position on, with the dex list read once every five minutes (about 250 with 8 dexes and no positions, about 490 with positions on 2 of them), so two or three unified watchers on one IP reach the limit. Funding paid since open is Hyperliquid's sign: positive is paid. Until Candle's server-side monitor exists, nothing warns you unless you poll candle perps risk or run candle perps watch. Candle's server may also watch this wallet; GET /perps/risk reports whether it does. Candle trades a unified account: setup switches a standard wallet to unified once its signing policy allows it, and a unified wallet is read through the unified path (balances and holds from its spot state, positions from every dex, and Hyperliquid's unified account ratio as the margin ratio). A standard wallet setup has not switched yet is read per dex as before. modify, margin, tpsl, schedule-cancel, flatten and close --pct are built, checked against this machine's own read of Hyperliquid, signed and submitted like every other write; tpsl and flatten are plans of several such steps, confirmed once (or --yes), and a plan that does not finish says so and exits 1 (3 when a signed step's submit did not answer). A key that is reduce-only (reduce-only on) can close, cancel, protect, schedule a cancel and add isolated margin, and nothing that opens or grows exposure; only the owner's device token turns it off, and it cancels no resting order and revokes no signed action.",
     usage: ["candle perps <subcommand> [flags]"],
     rows: [
       {
@@ -101848,6 +101870,17 @@ init_human_output();
 init_solana_alt();
 init_solana_lite();
 var NATIVE_MINT2 = "So11111111111111111111111111111111111111112";
+var JITO_TIP_ACCOUNTS = new Set([
+  "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+  "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+  "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+  "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+  "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+  "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+  "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+  "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"
+]);
+var isTip = (t) => t.to !== undefined && JITO_TIP_ACCOUNTS.has(t.to);
 var LAMPORTS_PER_SIGNATURE = 5000n;
 var TOKEN_ACCOUNT_RENT_LAMPORTS = 2039280n;
 var BUYER_TALLY_RENT_LAMPORTS = 1461600n;
@@ -101984,14 +102017,16 @@ function readLaunchBundle(args) {
     const wrapped = buy.systemTransfers.filter((t) => t.to === wrapAccount).reduce((sum, t) => sum + t.lamports, 0n);
     if (wrapped !== args.buyRaw)
       throw new BundleReadError("leg 1 does not wrap the confirmed --buy");
-    feeRaw = buy.systemTransfers.filter((t) => t.to !== wrapAccount).reduce((sum, t) => sum + t.lamports, 0n);
+    feeRaw = buy.systemTransfers.filter((t) => t.to !== wrapAccount && !isTip(t)).reduce((sum, t) => sum + t.lamports, 0n);
     quoteRaw = 0n;
   } else {
-    if (buy.systemTransfers.length)
+    if (buy.systemTransfers.some((t) => !isTip(t)))
       throw new BundleReadError("leg 1 moves SOL on a token-quoted buy");
     feeRaw = buy.tokenOut;
     quoteRaw = args.buyRaw + buy.tokenOut + launch.tokenOut;
   }
+  if ([...launch.systemTransfers, ...buy.systemTransfers].filter(isTip).length > 1)
+    throw new BundleReadError("the bundle pays more than one Jito tip");
   return { lamports: launch.lamports + buy.lamports + registerLamports, quoteRaw, feeRaw };
 }
 
@@ -102414,7 +102449,7 @@ function buyNotice(buy, chain2) {
     return `Launch creates the token only. Make the first buy with a separate candle swap. Price impact does not apply to creation.
 `;
   return chain2 === "hood" ? `Launch creates the token, then spends ${buy.display} on a first buy on the new curve, as the last leg. Candle reserves the buy against this key's spend window before any leg is signed. If the buy leg never lands, the token exists with no first buy. Price impact does not apply to creation.
-` : `Launch creates the token, then spends ${buy.display} on a first buy from the same wallet as its own transaction. Both go to Candle as one Jito bundle: the launch and the first buy land together or not at all. The bundle pays a Jito tip from this wallet, inside the launch transaction. Candle reserves both against this key's spend window before anything is signed. Price impact does not apply to creation.
+` : `Launch creates the token, then spends ${buy.display} on a first buy from the same wallet as its own transaction. Both go to Candle as one Jito bundle: the launch and the first buy land together or not at all. The bundle pays a Jito tip from this wallet, inside the first buy's transaction (or the launch transaction when the first buy is not server-signed). Candle reserves both against this key's spend window before anything is signed. Price impact does not apply to creation.
 `;
 }
 function flagChain(flags) {
@@ -105224,7 +105259,8 @@ var HYPERLIQUID_ALLOWED_ACTION_TYPES2 = [
   "modify",
   "updateLeverage",
   "updateIsolatedMargin",
-  "scheduleCancel"
+  "scheduleCancel",
+  "agentSetAbstraction"
 ];
 var HYPERLIQUID_EXCHANGE_URLS2 = {
   mainnet: "https://api.hyperliquid.xyz/exchange",
@@ -105434,7 +105470,7 @@ async function hyperliquidAccountMode2(fetcher, network2, address3) {
 }
 function perpsSetupStatusProblem2(status, expect) {
   if (!HYPERLIQUID_STANDARD_ACCOUNT_MODES2.includes(expect.mode) && expect.mode !== "unifiedAccount")
-    return `the account is in ${expect.mode} mode on Hyperliquid; Candle trades only a standard account`;
+    return `the account is in ${expect.mode} mode on Hyperliquid; Candle trades a unified account (or a standard one setup has not switched yet)`;
   if (status.network !== expect.network)
     return `the setup answer is for ${String(status.network)}`;
   if (typeof status.address !== "string" || status.address.toLowerCase() !== expect.address.toLowerCase())
@@ -105447,6 +105483,12 @@ function perpsSetupStatusProblem2(status, expect) {
     return "the setup answer names a builder that is not Candle's";
   if (status.ready === true && (typeof status.approvedFeeTenthsBps !== "number" || status.approvedFeeTenthsBps < HYPERLIQUID_MAX_BUILDER_FEE_TENTHS_BPS2))
     return "the setup answer reports ready without Candle's builder approval";
+  if (status.ready !== true && status.action?.type === "agentSetAbstraction") {
+    if (!HYPERLIQUID_STANDARD_ACCOUNT_MODES2.includes(expect.mode))
+      return "the setup answer switches an account that is not in standard mode";
+    if (typeof status.approvedFeeTenthsBps !== "number" || status.approvedFeeTenthsBps < HYPERLIQUID_MAX_BUILDER_FEE_TENTHS_BPS2)
+      return "the setup answer switches the account before Candle's builder approval";
+  }
   return null;
 }
 function checkBuilderField2(action, builder) {
@@ -105477,7 +105519,8 @@ var ACTION_KEYS2 = {
   modify: { required: ["type", "oid", "order"], optional: [] },
   updateLeverage: { required: ["type", "asset", "isCross", "leverage"], optional: [] },
   updateIsolatedMargin: { required: ["type", "asset", "isBuy", "ntli"], optional: [] },
-  scheduleCancel: { required: ["type"], optional: ["time"] }
+  scheduleCancel: { required: ["type"], optional: ["time"] },
+  agentSetAbstraction: { required: ["type", "abstraction"], optional: [] }
 };
 function exactKeys2(value, required, optional2 = []) {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -105491,6 +105534,8 @@ function actionShapeProblem2(action) {
     return null;
   if (!exactKeys2(action, shape.required, shape.optional))
     return `the ${String(action.type)} action carries unexpected or missing fields`;
+  if (action.type === "agentSetAbstraction" && action.abstraction !== "u")
+    return "Candle switches an account only to unified";
   if (action.type === "order") {
     if (!["na", "normalTpsl", "positionTpsl"].includes(action.grouping))
       return "unexpected order grouping";
@@ -105593,7 +105638,8 @@ function checkActionIntent2(action, opts) {
     tpsl: "order",
     scheduleCancel: "scheduleCancel"
   };
-  if (action.type !== types4[method])
+  const setupSwitch = method === "setup" && action.type === "agentSetAbstraction";
+  if (action.type !== types4[method] && !setupSwitch)
     return "action type does not match the requested method";
   if (opts.keyReduceOnly === true && method === "open")
     return "this key is reduce-only and an open is not reducing";
@@ -106800,18 +106846,16 @@ function perpsRiskFromLimits2(body) {
   if (!reported)
     return {
       thresholds: { ...HYPERLIQUID_RISK_DEFAULTS2, source: "defaults (server did not report)" },
-      stored,
-      unifiedAccounts: record6.unifiedAccounts === true
+      stored
     };
   const effective = isRecord6(record6.perpsRiskEffective) ? effectivePerpsRisk2(pickSettings2(record6.perpsRiskEffective)) : effectivePerpsRisk2(stored);
   if (perpsRiskProblem2(effective) !== null)
     return {
       thresholds: { ...HYPERLIQUID_RISK_DEFAULTS2, source: "defaults (server did not report)" },
-      stored,
-      unifiedAccounts: record6.unifiedAccounts === true
+      stored
     };
   const source2 = stored && Object.keys(stored).length > 0 ? "key" : "defaults";
-  return { thresholds: { ...effective, source: source2 }, stored, unifiedAccounts: record6.unifiedAccounts === true };
+  return { thresholds: { ...effective, source: source2 }, stored };
 }
 function pickSettings2(raw2) {
   const out = {};
@@ -107396,7 +107440,7 @@ async function readPerpsRisk2(opts) {
   const earliest = Math.min(...times);
   if (Math.max(...times) - earliest > PERPS_RISK_STALE_MS2)
     return unknownRiskReport2(identity4, opts.thresholds, "PERPS_READ_STALE", earliest, mode.value);
-  if (opts.unifiedAccounts === true && mode.value === HYPERLIQUID_UNIFIED_MODE2)
+  if (mode.value === HYPERLIQUID_UNIFIED_MODE2)
     return readUnifiedPerpsRisk2(opts, { state: state.value, market: market.value, mode: mode.value }, times);
   return hyperliquidRiskReport2(state.value, market.value, mode.value, opts.thresholds, earliest, identity4);
 }
@@ -107604,7 +107648,7 @@ async function watchPerpsRisk(opts) {
       if (mode === undefined || opts.now() - modeAt >= PERPS_WATCH_REFRESH_MS) {
         mode = await readHyperliquidAccountMode2(opts.fetcher, opts.network, opts.address, info3);
         modeAt = opts.now();
-        if (opts.unifiedAccounts === true && mode === HYPERLIQUID_UNIFIED_MODE2)
+        if (mode === HYPERLIQUID_UNIFIED_MODE2)
           dexCollaterals = await readHyperliquidDexCollaterals2(opts.fetcher, opts.network, info3);
       }
       report2 = await readPerpsRisk2({
@@ -107613,7 +107657,6 @@ async function watchPerpsRisk(opts) {
         thresholds,
         now: opts.now,
         mode,
-        ...opts.unifiedAccounts === true ? { unifiedAccounts: true } : {},
         ...dexCollaterals ? { dexCollaterals } : {},
         ...info3
       });
@@ -107830,14 +107873,10 @@ async function perpsEngineInputs(ctx, key) {
     });
     if (!result2.ok)
       throw new Error("thresholds read failed");
-    const { thresholds, unifiedAccounts } = perpsRiskFromLimits2(result2.body);
-    return { thresholds, unifiedAccounts };
+    return { thresholds: perpsRiskFromLimits2(result2.body).thresholds };
   } catch {
-    return { thresholds: perpsRiskFromLimits2(null).thresholds, unifiedAccounts: false };
+    return { thresholds: perpsRiskFromLimits2(null).thresholds };
   }
-}
-async function perpsUnifiedAccountsFor(ctx, key) {
-  return (await perpsEngineInputs(ctx, key)).unifiedAccounts;
 }
 async function perpsThresholdsStrict(ctx, key) {
   const result2 = await apiRequest("/api/v1/agent/keys/self/limits", {
@@ -107857,7 +107896,7 @@ function readFailure(error) {
   return error;
 }
 function unknownFailure(report2) {
-  const message = report2.reason === "PERPS_ACCOUNT_MODE" ? report2.mode === "unifiedAccount" ? "Hyperliquid reports this account in unifiedAccount mode, and Candle's unified accounts are off, so its risk is not read here. No level was computed." : `Hyperliquid reports this account in ${safeText(report2.mode)} mode, whose perps margin clearinghouseState does not describe. No level was computed.` : report2.reason === "PERPS_READ_STALE" ? "The Hyperliquid reads completed more than 30 s apart. No level was computed; run it again." : "Hyperliquid could not be read. No level was computed.";
+  const message = report2.reason === "PERPS_ACCOUNT_MODE" ? `Hyperliquid reports this account in ${safeText(report2.mode)} mode, which Candle does not trade. No level was computed.` : report2.reason === "PERPS_READ_STALE" ? "The Hyperliquid reads completed more than 30 s apart. No level was computed; run it again." : "Hyperliquid could not be read. No level was computed.";
   return new TradingError(report2.reason ?? "PERPS_READ_FAILED", message, { details: { report: report2 } });
 }
 var pct3 = (fraction) => fraction === null ? "-" : `${(fraction * 100).toFixed(1)}%`;
@@ -108064,14 +108103,13 @@ async function perpsRisk(args, ctx) {
   try {
     const key = await tradingKey(ctx);
     const { row: row2 } = await perpsWallet(ctx, key, parsed.values["--wallet"]);
-    const { thresholds, unifiedAccounts } = await perpsEngineInputs(ctx, key);
+    const { thresholds } = await perpsEngineInputs(ctx, key);
     const report2 = await readPerpsRisk2({
       fetcher: fetcherOf2(ctx),
       network: perpsNetwork(ctx),
       walletId: row2.id,
       address: row2.address,
       thresholds,
-      ...unifiedAccounts ? { unifiedAccounts: true } : {},
       now: ctx.deps.now,
       ...infoOpts(ctx)
     }).catch((error) => {
@@ -108120,7 +108158,7 @@ async function perpsAccount(args, ctx) {
   try {
     const key = await tradingKey(ctx);
     const { row: row2 } = await perpsWallet(ctx, key, parsed.values["--wallet"]);
-    const { thresholds, unifiedAccounts } = await perpsEngineInputs(ctx, key);
+    const { thresholds } = await perpsEngineInputs(ctx, key);
     const network2 = perpsNetwork(ctx);
     const [report2, recent] = await Promise.all([
       readPerpsRisk2({
@@ -108129,7 +108167,6 @@ async function perpsAccount(args, ctx) {
         walletId: row2.id,
         address: row2.address,
         thresholds,
-        ...unifiedAccounts ? { unifiedAccounts: true } : {},
         now: ctx.deps.now,
         ...infoOpts(ctx)
       }),
@@ -108176,7 +108213,7 @@ function writeAccountText(ctx, account, report2) {
 `.trim());
 }
 async function positionsAdditions2(ctx, key, row2) {
-  const { thresholds, unifiedAccounts } = await perpsEngineInputs(ctx, key);
+  const { thresholds } = await perpsEngineInputs(ctx, key);
   const identity4 = { walletId: row2.id, address: row2.address, network: perpsNetwork(ctx) };
   let report2;
   try {
@@ -108184,7 +108221,6 @@ async function positionsAdditions2(ctx, key, row2) {
       ...identity4,
       fetcher: fetcherOf2(ctx),
       thresholds,
-      ...unifiedAccounts ? { unifiedAccounts: true } : {},
       now: ctx.deps.now,
       ...infoOpts(ctx)
     });
@@ -108259,12 +108295,6 @@ async function perpsWatch(args, ctx) {
       line({ event: "hook", hook: name2, level, ...result2, durationMs: ctx.deps.now() - started });
     }));
   };
-  let unifiedAccounts = false;
-  try {
-    unifiedAccounts = await perpsUnifiedAccountsFor(ctx, key);
-  } catch {
-    unifiedAccounts = false;
-  }
   try {
     const result2 = await watchPerpsRisk({
       fetcher: fetcherOf2(ctx),
@@ -108272,7 +108302,6 @@ async function perpsWatch(args, ctx) {
       walletId: row2.id,
       address: row2.address,
       thresholds: () => perpsThresholdsStrict(ctx, key),
-      ...unifiedAccounts ? { unifiedAccounts: true } : {},
       intervalMs: interval * 1000,
       heartbeatMs: heartbeat * 1000,
       now: ctx.deps.now,
@@ -108643,6 +108672,10 @@ function previewLines2(build) {
     ];
   if (action.type === "approveBuilderFee")
     return [`Approve Candle's builder ${safeText(action.builder)} at ${safeText(action.maxFeeRate)} (once).`];
+  if (action.type === "agentSetAbstraction")
+    return [
+      "Switch this Hyperliquid account to a unified account (once). No funds move: perps and spot then share one USDC balance."
+    ];
   if (action.type === "cancel")
     return action.cancels.map((o) => `Cancel asset ${o.a} order ${o.o}.`);
   if (action.type === "updateLeverage")
@@ -108710,20 +108743,8 @@ async function runPerpsWrite(ctx, opts) {
     } catch (error) {
       throw new TradingError("PERPS_UNAVAILABLE", `${error instanceof Error ? error.message : "Cannot read the account mode from Hyperliquid"}. Nothing was requested.`);
     }
-    if (!HYPERLIQUID_STANDARD_ACCOUNT_MODES2.includes(mode)) {
-      let unifiedOn = false;
-      if (mode === "unifiedAccount") {
-        try {
-          unifiedOn = await perpsUnifiedAccountsFor(ctx, key);
-        } catch {
-          unifiedOn = false;
-        }
-      }
-      if (unifiedOn)
-        notice(ctx.deps, "stderr", "note", "Hyperliquid reports this account in unifiedAccount mode and Candle's unified accounts are on; setup continues on the unified path.".trim());
-      else
-        throw new TradingError("PERPS_ACCOUNT_MODE", mode === "unifiedAccount" ? "This Hyperliquid account is in unifiedAccount mode and Candle's unified accounts are off, so setup does not continue. This is not a missing fee approval. Nothing was requested or signed." : `This Hyperliquid account is in ${safeText(mode)} mode. Candle trades only a standard account and does not change modes; switch it back to standard mode on Hyperliquid, then run setup again. This is not a missing fee approval. Nothing was requested or signed.`);
-    }
+    if (!HYPERLIQUID_STANDARD_ACCOUNT_MODES2.includes(mode) && mode !== "unifiedAccount")
+      throw new TradingError("PERPS_ACCOUNT_MODE", `This Hyperliquid account is in ${safeText(mode)} mode. Candle trades a unified account and does not change from this mode; switch it back to standard mode on Hyperliquid, then run setup again and it switches the account to unified. This is not a missing fee approval. Nothing was requested or signed.`);
   }
   if (wallet3.id === "embedded" && ["open", "close"].includes(method) && opts.body.clientId == null) {
     opts.body = { ...opts.body, clientId: `0x${randomUUID11().replaceAll("-", "")}` };
