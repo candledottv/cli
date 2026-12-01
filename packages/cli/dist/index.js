@@ -208,7 +208,7 @@ var init_api_key_file = __esm(() => {
 });
 
 // src/version.ts
-var CLI_VERSION = "0.13.53";
+var CLI_VERSION = "0.13.54";
 
 // src/client.ts
 function withCliClientSurface(doFetch) {
@@ -11032,7 +11032,7 @@ var init_chain_registry = __esm(() => {
 });
 
 // ../mcp/src/version.ts
-var SERVER_VERSION = "0.10.49";
+var SERVER_VERSION = "0.10.50";
 
 // ../mcp/src/client.ts
 function isLoopbackHost2(hostname) {
@@ -15966,6 +15966,205 @@ var init_token_pages = __esm(() => {
   };
 });
 
+// ../mcp/src/updates.ts
+function isRecord3(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function nonEmpty(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+function resolveUpdatesUrl(env) {
+  const configured = env[UPDATES_URL_ENV]?.trim();
+  if (!configured)
+    return { ok: true, url: DEFAULT_UPDATES_URL };
+  try {
+    const parsed = new URL(configured);
+    const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
+      return { ok: false, error: `${UPDATES_URL_ENV} must use https:// (got ${configured})` };
+    }
+    return { ok: true, url: parsed.href };
+  } catch {
+    return { ok: false, error: `${UPDATES_URL_ENV} is not a valid URL: ${configured}` };
+  }
+}
+function parseUpdatesFeed(raw2) {
+  if (!isRecord3(raw2) || !Array.isArray(raw2.entries))
+    return null;
+  const version = typeof raw2.version === "number" ? raw2.version : 1;
+  const generatedAt = nonEmpty(raw2.generatedAt) && !Number.isNaN(Date.parse(String(raw2.generatedAt))) ? String(raw2.generatedAt) : new Date(0).toISOString();
+  const entries2 = [];
+  const seen = new Set;
+  for (const item of raw2.entries) {
+    if (!isRecord3(item))
+      continue;
+    const id = nonEmpty(item.id);
+    const slug = nonEmpty(item.slug);
+    const title = nonEmpty(item.title);
+    const publishedAt = nonEmpty(item.publishedAt);
+    const summary = nonEmpty(item.summary);
+    const promise = nonEmpty(item.promise) ?? summary;
+    const ctaPath = nonEmpty(item.ctaPath) ?? UPDATES_SITE_URL;
+    const tier = typeof item.tier === "string" && VALID_TIERS.has(item.tier) ? item.tier : null;
+    const audience = typeof item.audience === "string" && VALID_AUDIENCES.has(item.audience) ? item.audience : null;
+    const status = typeof item.status === "string" && VALID_STATUSES.has(item.status) ? item.status : null;
+    if (!id || !slug || !title || !publishedAt || Number.isNaN(Date.parse(publishedAt)) || !summary || !promise) {
+      continue;
+    }
+    if (!tier || !audience || !status || status !== "published" || seen.has(id))
+      continue;
+    seen.add(id);
+    const rawMedia = isRecord3(item.media) ? item.media : {};
+    const ctaLabel = nonEmpty(item.ctaLabel);
+    entries2.push({
+      id,
+      slug,
+      title,
+      tier,
+      audience,
+      publishedAt,
+      promise,
+      summary,
+      ctaPath,
+      ...ctaLabel ? { ctaLabel } : {},
+      media: {
+        ...nonEmpty(rawMedia.still) ? { still: nonEmpty(rawMedia.still) } : {},
+        ...nonEmpty(rawMedia.gif) ? { gif: nonEmpty(rawMedia.gif) } : {},
+        ...nonEmpty(rawMedia.video) ? { video: nonEmpty(rawMedia.video) } : {},
+        ...nonEmpty(rawMedia.og) ? { og: nonEmpty(rawMedia.og) } : {},
+        ...nonEmpty(rawMedia.alt) ? { alt: nonEmpty(rawMedia.alt) } : {}
+      },
+      status,
+      url: `https://candle.tv/updates/${encodeURIComponent(slug)}/`
+    });
+  }
+  entries2.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+  return { version, generatedAt, entries: entries2 };
+}
+function audienceForSurface(surface) {
+  if (surface === "all")
+    return null;
+  if (surface === "web" || surface === "traders")
+    return "traders";
+  if (surface === "cli" || surface === "mcp" || surface === "tui" || surface === "developers")
+    return "developers";
+  return "agents";
+}
+function renderUpdatesMarkdown(entries2) {
+  if (entries2.length === 0) {
+    return `No published updates matched this filter. Full changelog: ${UPDATES_SITE_URL}`;
+  }
+  const lines = ["# Candle Product Updates", ""];
+  for (const entry of entries2) {
+    const date = entry.publishedAt.slice(0, 10);
+    lines.push(`- **${entry.title}** (${date}, ${entry.tier}, ${entry.audience}): ${entry.promise} (${entry.url})`);
+  }
+  lines.push("", `Full changelog: ${UPDATES_SITE_URL}`);
+  return lines.join(`
+`);
+}
+async function readCandleUpdates(args, env, fetchFn = globalThis.fetch) {
+  const surface = args.surface ?? "all";
+  const tier = args.tier ?? "all";
+  const limit = args.limit ?? 10;
+  const resolved = resolveUpdatesUrl(env);
+  if (!resolved.ok) {
+    return {
+      isError: true,
+      content: [
+        { type: "text", text: JSON.stringify({ error: { code: "INVALID_UPDATES_URL", message: resolved.error } }) }
+      ]
+    };
+  }
+  let raw2;
+  try {
+    const res = await fetchFn(resolved.url, {
+      method: "GET",
+      headers: { Accept: "application/json" }
+    });
+    if (!res.ok) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: {
+                code: "UPDATES_FETCH_FAILED",
+                message: `Could not fetch updates from ${resolved.url} (HTTP ${res.status}).`
+              }
+            })
+          }
+        ]
+      };
+    }
+    raw2 = JSON.parse(await res.text());
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            error: {
+              code: "UPDATES_UNREACHABLE",
+              message: `Could not reach ${resolved.url} (${detail}).`
+            }
+          })
+        }
+      ]
+    };
+  }
+  const feed = parseUpdatesFeed(raw2);
+  if (!feed) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            error: {
+              code: "UPDATES_MALFORMED",
+              message: `Updates feed at ${resolved.url} returned an unexpected shape.`
+            }
+          })
+        }
+      ]
+    };
+  }
+  const audience = audienceForSurface(surface);
+  const filtered = feed.entries.filter((entry) => (!audience || entry.audience === audience) && (tier === "all" || entry.tier === tier)).slice(0, limit);
+  const payload = {
+    version: feed.version,
+    generatedAt: feed.generatedAt,
+    source: resolved.url,
+    surface,
+    tier,
+    limit,
+    totalPublished: feed.entries.length,
+    entries: filtered
+  };
+  return {
+    content: [
+      { type: "text", text: JSON.stringify(payload) },
+      { type: "text", text: renderUpdatesMarkdown(filtered) }
+    ]
+  };
+}
+var DEFAULT_UPDATES_URL = "https://candle.tv/updates.json", UPDATES_SITE_URL = "https://candle.tv/updates/", UPDATES_URL_ENV = "CANDLE_UPDATES_URL", updatesToolShape, VALID_TIERS, VALID_AUDIENCES, VALID_STATUSES;
+var init_updates = __esm(() => {
+  init_zod();
+  updatesToolShape = {
+    surface: exports_external.enum(["all", "traders", "developers", "agents", "web", "cli", "mcp", "tui"]).optional().describe("Filter updates by surface or audience (default: all)."),
+    tier: exports_external.enum(["all", "headline", "notable"]).optional().describe("Filter by update tier (default: all)."),
+    limit: exports_external.number().int().min(1).max(50).optional().describe("Maximum number of published updates to return (1 to 50; default: 10).")
+  };
+  VALID_TIERS = new Set(["headline", "notable"]);
+  VALID_AUDIENCES = new Set(["traders", "developers", "agents"]);
+  VALID_STATUSES = new Set(["published", "withdrawn"]);
+});
+
 // ../mcp/src/tools.ts
 var exports_tools = {};
 __export(exports_tools, {
@@ -17096,6 +17295,12 @@ function registerToolSubset(server, options) {
       ]
     };
   });
+  register("candle_updates", {
+    title: "Candle product updates",
+    description: "Reads verified published Candle product updates from https://candle.tv/updates.json. No key needed. Reads only. " + "Supports filtering by surface/audience (all, traders, developers, agents, web, cli, mcp, tui), tier (all, headline, notable), " + "and limit (1 to 50). Returns the parsed JSON payload and a Markdown summary.",
+    inputSchema: updatesToolShape,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+  }, (args) => readCandleUpdates(args, env, doFetch));
   register("candle_get_operation", {
     title: "What happened to a write",
     description: "Look up a trade, swap or launch by clientId and kind, or supply only operationId for a Hood TEE guard. While guard.recoveryRequired is true, read status and follow clearingCondition; never repeat the trade. " + `Reads only; moves nothing.
@@ -17653,6 +17858,7 @@ var init_tools = __esm(() => {
   init_token_metadata();
   init_token_pages();
   init_update_notice();
+  init_updates();
   VAMP_CANDIDATES_DESCRIPTION = "Lists Solana tokens that are close to graduating or graduated in the last 6 hours whose ticker other tokens " + "are copying, most-copied in the last 24 hours first. Each entry carries a launch draft (name, ticker, image URL) " + "for `candle_launch_token` or `candle_launch_and_seed`; draft notes identify fields you must supply or adjust. " + "Upload your own image through the agent image upload when the image is unavailable. Use `dryRun: true` first. " + "Counts exclude the candidate itself and cover both Solana and Hood launches at the venues returned in " + "`coverage`, not Candle's own. `coverage.since` is the returned Solana coverage date; Hood history may differ.";
   localProfileTools = new WeakMap;
   stakingWriteShape = {
@@ -17706,6 +17912,7 @@ var init_tools = __esm(() => {
     "candle_get_perp_candles",
     "candle_get_perp_market",
     "candle_get_plans",
+    "candle_updates",
     "candle_trade",
     "candle_trade_execute",
     "candle_launch_and_seed",
@@ -25466,7 +25673,7 @@ function parseVaultFile(raw2) {
   } catch {
     refuse("VAULT_UNREADABLE", "The vault file is not valid JSON.");
   }
-  if (!isRecord3(value))
+  if (!isRecord4(value))
     refuse("VAULT_UNREADABLE", "The vault file is not a JSON object.");
   if (value.format !== VAULT_FORMAT) {
     throw new VaultError("VAULT_FORMAT_UNKNOWN", `Not a Candle vault: format is ${JSON.stringify(value.format)}.`);
@@ -25513,12 +25720,12 @@ function parseVaultFile(raw2) {
   if (!Array.isArray(value.keys))
     refuse("VAULT_UNREADABLE", "keys is missing or not an array.");
   for (const blob of value.keys) {
-    if (!isRecord3(blob) || typeof blob.id !== "string" || !isBlob(blob)) {
+    if (!isRecord4(blob) || typeof blob.id !== "string" || !isBlob(blob)) {
       refuse("VAULT_UNREADABLE", "A key blob is malformed.");
     }
   }
   for (const envelope of value.envelopes) {
-    if (!isRecord3(envelope))
+    if (!isRecord4(envelope))
       refuse("VAULT_UNREADABLE", "An envelope is not a JSON object.");
     for (const field of ["id", "factor", "domain", "label", "createdAt"]) {
       if (typeof envelope[field] !== "string") {
@@ -25530,7 +25737,7 @@ function parseVaultFile(raw2) {
       refuse("VAULT_UNREADABLE", `Envelope ${String(envelope.id)} has a malformed wrap.`);
     }
     if (envelope.factor === "passphrase") {
-      if (!isRecord3(envelope.kdf))
+      if (!isRecord4(envelope.kdf))
         refuse("VAULT_UNREADABLE", `Envelope ${String(envelope.id)} has no kdf record.`);
       if (envelope.strength !== "generated-103" && envelope.strength !== "user-chosen") {
         refuse("VAULT_UNREADABLE", `Envelope ${String(envelope.id)} has an unrecognized strength.`);
@@ -25599,7 +25806,7 @@ function assertPlatformPasskeyEnvelopeShape(envelope) {
   if (envelope.saltDerivation !== "platform")
     bad("does not record saltDerivation: platform");
   const helper = envelope.helper;
-  if (!isRecord3(helper)) {
+  if (!isRecord4(helper)) {
     bad("has no helper record");
     return;
   }
@@ -25616,7 +25823,7 @@ function assertSecureEnclaveEnvelopeShape(envelope) {
   if (envelope.domain !== "this-device")
     bad(`has domain ${JSON.stringify(envelope.domain)}, expected this-device`);
   const helper = envelope.helper;
-  if (!isRecord3(helper)) {
+  if (!isRecord4(helper)) {
     bad("has no helper record");
     return;
   }
@@ -25633,7 +25840,7 @@ function assertSecureEnclaveEnvelopeShape(envelope) {
   if (envelope.accessControl !== "biometryCurrentSet")
     bad("does not record accessControl: biometryCurrentSet");
   const kek = envelope.kek;
-  if (!isRecord3(kek)) {
+  if (!isRecord4(kek)) {
     bad("has no kek record");
     return;
   }
@@ -25658,7 +25865,7 @@ function parseIndexPlaintext(bytes, version = LEGACY_VAULT_VERSION) {
   } catch {
     refuse("VAULT_INDEX_INVALID", "The vault index is not valid JSON.");
   }
-  if (!isRecord3(value))
+  if (!isRecord4(value))
     refuse("VAULT_INDEX_INVALID", "The vault index is not a JSON object.");
   for (const field of Object.keys(value)) {
     if (field === "evmRecordKey" && version === EVM_TEE_VAULT_VERSION)
@@ -25750,7 +25957,7 @@ function serializeIndexPlaintext(index, version) {
   return { hd, entries: index.entries };
 }
 function parseHd(value, version) {
-  if (!isRecord3(value))
+  if (!isRecord4(value))
     refuse("VAULT_INDEX_INVALID", "The index has no hd record.");
   for (const field of Object.keys(value)) {
     const allowed = [
@@ -25770,10 +25977,10 @@ function parseHd(value, version) {
   if (typeof value.rootExported !== "boolean")
     refuse("VAULT_INDEX_INVALID", "hd.rootExported is not a boolean.");
   const counters = value.nextIndex;
-  if (!isRecord3(counters))
+  if (!isRecord4(counters))
     refuse("VAULT_INDEX_INVALID", "hd.nextIndex is missing.");
   const exposed = value.exposedIndexes;
-  if (!isRecord3(exposed))
+  if (!isRecord4(exposed))
     refuse("VAULT_INDEX_INVALID", "hd.exposedIndexes is missing.");
   const nextIndex = {};
   const exposedIndexes = {};
@@ -25810,7 +26017,7 @@ function parseHd(value, version) {
   let discovery;
   if (value.discovery !== undefined) {
     const record2 = value.discovery;
-    if (!isRecord3(record2))
+    if (!isRecord4(record2))
       refuse("VAULT_INDEX_INVALID", "hd.discovery is not an object.");
     if (record2.complete !== false) {
       refuse("VAULT_INDEX_INVALID", "hd.discovery.complete is not false; no command ever writes it true.");
@@ -25821,7 +26028,7 @@ function parseHd(value, version) {
     const parsedCounts = {};
     for (const field of ["requestedCounts", "highestMatched"]) {
       const counts = record2[field];
-      if (!isRecord3(counts) || !Number.isInteger(counts.solanaVault) || !Number.isInteger(counts.solanaTee)) {
+      if (!isRecord4(counts) || !Number.isInteger(counts.solanaVault) || !Number.isInteger(counts.solanaTee)) {
         refuse("VAULT_INDEX_INVALID", `hd.discovery.${field} is missing or malformed.`);
       }
       if (onDisk.includes("solanaExternal")) {
@@ -25854,7 +26061,7 @@ function parseHd(value, version) {
   };
 }
 function parseEntry(value, version) {
-  if (!isRecord3(value))
+  if (!isRecord4(value))
     refuse("VAULT_INDEX_INVALID", "An index entry is not a JSON object.");
   for (const field of Object.keys(value)) {
     if (!KEY_ENTRY_FIELDS.includes(field)) {
@@ -25891,7 +26098,7 @@ function parseEntry(value, version) {
   }
   if (value.derivation !== undefined) {
     const derivation = value.derivation;
-    if (!isRecord3(derivation) || derivation.scheme !== "slip10-ed25519" && derivation.scheme !== "bip32-secp256k1" || typeof derivation.path !== "string") {
+    if (!isRecord4(derivation) || derivation.scheme !== "slip10-ed25519" && derivation.scheme !== "bip32-secp256k1" || typeof derivation.path !== "string") {
       refuse("VAULT_INDEX_INVALID", `Entry ${String(value.id)} has a malformed derivation.`);
     }
     for (const field of Object.keys(derivation)) {
@@ -25901,7 +26108,7 @@ function parseEntry(value, version) {
     }
   }
   const exposure = value.exposure;
-  if (!isRecord3(exposure) || typeof exposure.everRemoteExposed !== "boolean" || typeof exposure.everExported !== "boolean") {
+  if (!isRecord4(exposure) || typeof exposure.everRemoteExposed !== "boolean" || typeof exposure.everExported !== "boolean") {
     refuse("VAULT_INDEX_INVALID", `Entry ${String(value.id)} has a malformed exposure record.`);
   }
   for (const field of Object.keys(exposure)) {
@@ -25934,7 +26141,7 @@ function parseEntry(value, version) {
 }
 function parseTee(value, entry) {
   const id = entry.id;
-  if (!isRecord3(value))
+  if (!isRecord4(value))
     refuse("VAULT_INDEX_INVALID", `Entry ${id} has malformed tee metadata.`);
   for (const field of Object.keys(value)) {
     if (!TEE_FIELDS.includes(field))
@@ -25959,7 +26166,7 @@ function parseTee(value, entry) {
   }
   if (value.grantIdentity !== undefined) {
     const grant = value.grantIdentity;
-    if (!isRecord3(grant) || typeof grant.account !== "string" || typeof grant.apiBaseUrl !== "string" || grant.source !== "operator-asserted" && grant.source !== "recorded-at-operation") {
+    if (!isRecord4(grant) || typeof grant.account !== "string" || typeof grant.apiBaseUrl !== "string" || grant.source !== "operator-asserted" && grant.source !== "recorded-at-operation") {
       refuse("VAULT_INDEX_INVALID", `Entry ${id}'s tee.grantIdentity is malformed.`);
     }
   }
@@ -25998,7 +26205,7 @@ function branchOfPath(path) {
     return { branch: "evmTee", index: Number(match[1]) };
   return;
 }
-var VAULT_FORMAT = "candle-vault", VAULT_VERSION = 3, LEGACY_VAULT_VERSION = 2, EVM_TEE_VAULT_VERSION = 4, SUPPORTED_VAULT_VERSIONS, BLOB_AAD_VERSION = 2, VAULT_CIPHER = "AES-256-GCM", CTAP2_RP_ID = "cli.candle.tv", SECURE_ENCLAVE_KEK_ALG = "ECIES-P256-SHA256-AESGCM", NON_HEADER_FIELDS, HEADER_FIELDS, TOP_LEVEL_FIELDS, ALL_BRANCHES, BRANCHES, LEGACY_BRANCHES, TEE_LIFECYCLES, TEE_REMOTE_STATES, KEY_ENTRY_FIELDS, LIFECYCLE_TABLE, isRecord3 = (value) => typeof value === "object" && value !== null && !Array.isArray(value), isBlob = (value) => isRecord3(value) && typeof value.iv === "string" && typeof value.ciphertext === "string", TEE_FIELDS;
+var VAULT_FORMAT = "candle-vault", VAULT_VERSION = 3, LEGACY_VAULT_VERSION = 2, EVM_TEE_VAULT_VERSION = 4, SUPPORTED_VAULT_VERSIONS, BLOB_AAD_VERSION = 2, VAULT_CIPHER = "AES-256-GCM", CTAP2_RP_ID = "cli.candle.tv", SECURE_ENCLAVE_KEK_ALG = "ECIES-P256-SHA256-AESGCM", NON_HEADER_FIELDS, HEADER_FIELDS, TOP_LEVEL_FIELDS, ALL_BRANCHES, BRANCHES, LEGACY_BRANCHES, TEE_LIFECYCLES, TEE_REMOTE_STATES, KEY_ENTRY_FIELDS, LIFECYCLE_TABLE, isRecord4 = (value) => typeof value === "object" && value !== null && !Array.isArray(value), isBlob = (value) => isRecord4(value) && typeof value.iv === "string" && typeof value.ciphertext === "string", TEE_FIELDS;
 var init_format = __esm(() => {
   init_crypto();
   init_errors2();
@@ -27433,7 +27640,7 @@ function authOptions(auth) {
   return "apiKey" in auth ? { auth: "key", credentials: { apiKey: auth.apiKey } } : { auth: "device", credentials: { deviceToken: auth.deviceToken } };
 }
 function allSignerWallets(view) {
-  return [...view.wallets.onSigner, ...view.wallets.legacy, ...view.wallets.moving];
+  return [...view.wallets.onSigner, ...view.wallets.legacy, ...view.wallets.moving, ...view.wallets.foreign ?? []];
 }
 function activeSigner(view) {
   if (view.state !== "active" || !view.signerQuorumId || !view.fingerprint || !view.spkiSha256)
@@ -27802,6 +28009,59 @@ var init_solana_endpoint = __esm(() => {
   init_errors2();
 });
 
+// src/wallet-owner.ts
+function isWalletOwner(value) {
+  if (!value || typeof value !== "object")
+    return false;
+  const owner = value;
+  if (owner.kind === "per-wallet" || owner.kind === "unknown")
+    return true;
+  return owner.kind === "key-signer" && typeof owner.keyPrefix === "string" && typeof owner.fingerprint === "string" && (owner.state === "active" || owner.state === "superseded" || owner.state === "revoked-key");
+}
+function ownerOf(row) {
+  return row && isWalletOwner(row.owner) ? row.owner : undefined;
+}
+function keySignerPhrase(owner) {
+  return `key ${owner.keyPrefix}'s signer ${owner.fingerprint}`;
+}
+function ownerCell(owner, here) {
+  const base2 = owner.kind === "key-signer" ? `key ${owner.keyPrefix}${owner.state === "superseded" ? " (previous signer)" : owner.state === "revoked-key" ? " (revoked key)" : ""}` : owner.kind;
+  return here === true ? `${base2} (here)` : base2;
+}
+function recoveryLine(wallet3) {
+  const name = wallet3.label ? wallet3.label : wallet3.id;
+  return `If that machine is gone, the funds come back with candle tee disable ${name}, then candle tee sweep ${wallet3.address ?? "<address>"}.`;
+}
+function repairLine(homeKey, owner) {
+  return `To trade it from here, give key ${homeKey} a signer, then run candle keys signer move ${homeKey} on the machine holding ${owner.keyPrefix}'s signer.`;
+}
+async function ownerHere(deps, owner, walletId) {
+  if (owner.kind === "key-signer") {
+    const entries2 = await localKeySigners(deps, owner.keyPrefix);
+    for (const entry of entries2) {
+      if (entry.fingerprint !== owner.fingerprint || entry.signerQuorumId === undefined)
+        continue;
+      try {
+        if (await deps.store.get(keySignerRef(entry.keyPrefix, entry.spkiSha256)) !== null)
+          return true;
+      } catch {}
+    }
+    return false;
+  }
+  if (owner.kind === "per-wallet") {
+    try {
+      return await deps.store.get(walletSignerRef(walletId)) !== null;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+var init_wallet_owner = __esm(() => {
+  init_key_signers();
+  init_secret_store();
+});
+
 // src/trading.ts
 import { createHash as createHash2, sign as sign4 } from "node:crypto";
 import { mkdir as mkdir7, open as open4, readFile as readFile8, rename as rename4, writeFile as writeFile4 } from "node:fs/promises";
@@ -27992,22 +28252,68 @@ async function inspectTradingWallet(ctx, row, appId, scope, chain2 = "solana", k
 }
 async function signerUnavailableMessage(ctx, row, key) {
   const name = row.label ? `${row.label} (${row.id})` : row.id;
+  const recovery = recoveryLine(row);
   const fallback = `This machine does not hold the signer that owns wallet ${name}. Use the machine that enabled it.`;
-  if (key === undefined || !row.signerQuorumId)
-    return fallback;
+  if (!row.signerQuorumId)
+    return `Candle cannot tell which signer owns wallet ${row.label ?? row.id}.
+${recovery}`;
+  if (key === undefined) {
+    const known = ownerOf(row);
+    return known ? ownerMessage(known, name, row, undefined, null) : `${fallback}
+${recovery}`;
+  }
   const read = await readSigner(ctx, "self", { apiKey: key.apiKey });
   if (!read.ok)
-    return fallback;
+    return ownerOf(row) ? ownerMessage(ownerOf(row), name, row, key.keyPrefix, null) : `${fallback}
+${recovery}`;
   const view = read.body;
   const prefix = view.keyPrefix ?? key.keyPrefix ?? "this key";
   const active = activeSigner(view);
+  const owner = ownerOf(row) ?? viewOwner(view, row.id);
+  if (owner)
+    return ownerMessage(owner, name, row, prefix, active);
   if (active !== null && active.signerQuorumId === row.signerQuorumId) {
-    return `Wallet ${name} is owned by key ${prefix}'s signer (${active.fingerprint}), which is on another machine. Trade it there, or run candle tee signer new --key ${prefix} here and move the wallets to it.`;
+    return `Wallet ${name} is owned by key ${prefix}'s signer (${active.fingerprint}), which is on another machine. Trade it there, or run candle tee signer new --key ${prefix} here and move the wallets to it.
+${recovery}`;
   }
   if (view.wallets?.moving?.some((wallet3) => wallet3.id === row.id)) {
-    return `Wallet ${name} is owned by a previous signer of key ${prefix}, which this machine does not hold; run candle keys signer move ${prefix} on the machine that does.`;
+    return `Wallet ${name} is owned by a previous signer of key ${prefix}, which this machine does not hold; run candle keys signer move ${prefix} on the machine that does.
+${recovery}`;
   }
+  return `${perWalletMessage(name, prefix, active)}
+${recovery}`;
+}
+function viewOwner(view, walletId) {
+  const wallets = [
+    ...view.wallets?.onSigner ?? [],
+    ...view.wallets?.legacy ?? [],
+    ...view.wallets?.moving ?? [],
+    ...view.wallets?.foreign ?? []
+  ];
+  return ownerOf(wallets.find((wallet3) => wallet3.id === walletId));
+}
+function perWalletMessage(name, prefix, active) {
   return `Wallet ${name} is owned by a signer this machine does not hold: its per-wallet signer is on the machine that promoted it${active !== null ? `. Run candle keys signer move ${prefix} there to move it onto key ${prefix}'s signer (${active.fingerprint})` : ""}.`;
+}
+function ownerMessage(owner, name, row, prefix, active) {
+  const recovery = recoveryLine(row);
+  const home = prefix ?? "this key";
+  if (owner.kind === "unknown")
+    return `Candle cannot tell which signer owns wallet ${row.label ?? row.id}.
+${recovery}`;
+  if (owner.kind === "per-wallet")
+    return `${perWalletMessage(name, home, active)}
+${recovery}`;
+  if (owner.keyPrefix !== prefix) {
+    return `Wallet ${name} is owned by key ${owner.keyPrefix}'s signer ${owner.fingerprint}, which this machine does not hold. ${repairLine(home, owner)}
+${recovery}`;
+  }
+  if (owner.state === "active") {
+    return `Wallet ${name} is owned by key ${home}'s signer (${owner.fingerprint}), which is on another machine. Trade it there, or run candle tee signer new --key ${home} here and move the wallets to it.
+${recovery}`;
+  }
+  return `Wallet ${name} is owned by a previous signer of key ${home}, which this machine does not hold; run candle keys signer move ${home} on the machine that does.
+${recovery}`;
 }
 async function tradingWallet(ctx, key, name, scope, chain2 = "solana") {
   const { rows, appId, keyPrefix, scopes } = await listTradingWallets(ctx, key, scope);
@@ -28498,6 +28804,7 @@ var init_trading = __esm(() => {
   init_evm_lite();
   init_key_signers();
   init_solana_endpoint();
+  init_wallet_owner();
   TradingError = class TradingError extends Error {
     code;
     suggestion;
@@ -28550,7 +28857,8 @@ var init_trading = __esm(() => {
     active: exports_external.boolean(),
     allowLaunch: exports_external.boolean(),
     privyWalletId: exports_external.string().optional(),
-    signerQuorumId: exports_external.string().optional()
+    signerQuorumId: exports_external.string().optional(),
+    owner: exports_external.unknown().optional()
   });
   walletPageSchema = exports_external.object({
     keyPrefix: exports_external.string().optional(),
@@ -47776,6 +48084,34 @@ async function probeSignerStates(rows, store, keySignerQuorums = new Set) {
   }
   return { states, ...storeError !== undefined ? { storeError } : {} };
 }
+async function ownersOf(deps, rows) {
+  const out = new Map;
+  let storeError;
+  for (const row of rows) {
+    const owner = ownerOf(row);
+    if (owner === undefined || typeof row._id !== "string")
+      continue;
+    let held = null;
+    try {
+      held = await localSignerFor(deps, row._id, row.signerQuorumId);
+    } catch (error) {
+      storeError ??= error instanceof Error ? error.message : String(error);
+    }
+    const here = owner.kind === "key-signer" ? held?.kind === "key" : owner.kind === "per-wallet" && held?.kind === "legacy";
+    out.set(row._id, owner.kind === "key-signer" ? { kind: owner.kind, keyPrefix: owner.keyPrefix, fingerprint: owner.fingerprint, state: owner.state, here } : { kind: owner.kind, here });
+  }
+  return { owners: out, storeError };
+}
+function ownerColumn(entry2) {
+  if (entry2 === undefined)
+    return;
+  return ownerCell(entry2.kind === "key-signer" ? {
+    kind: "key-signer",
+    keyPrefix: entry2.keyPrefix,
+    fingerprint: entry2.fingerprint,
+    state: entry2.state
+  } : { kind: entry2.kind }, entry2.here);
+}
 function signerCell(state, row) {
   if (state === undefined || state === "none" && row.revokedAt)
     return "-";
@@ -47817,7 +48153,10 @@ async function wallets(args, ctx) {
   const listing = linked.listing;
   const linkedRows = listing.rows;
   const keySignerQuorums = new Set((await localKeySigners(deps)).flatMap((entry2) => entry2.signerQuorumId ? [entry2.signerQuorumId] : []));
-  const { states: signerStates, storeError } = await probeSignerStates(linkedRows, deps.store, keySignerQuorums);
+  const probed = await probeSignerStates(linkedRows, deps.store, keySignerQuorums);
+  const signerStates = probed.states;
+  const { owners, storeError: ownersStoreError } = await ownersOf(deps, linkedRows);
+  const storeError = probed.storeError ?? ownersStoreError;
   if (storeError !== undefined) {
     if (json)
       deps.stderr.write(`Could not read the signer store: ${storeError}
@@ -47841,6 +48180,7 @@ async function wallets(args, ctx) {
         continueCursor: listing.continueCursor
       },
       signers: Object.fromEntries(signerStates),
+      owners: Object.fromEntries(owners),
       walletCount: linkedRows.length,
       truncated: listing.incomplete !== undefined
     })}
@@ -47889,13 +48229,24 @@ ${heading(`Linked wallets (${linkedRows.length})`, style)}
           ["Kind", isTeeRow(wallet3) ? "tee" : "linked"],
           ["Revoked", wallet3.revokedAt ? "yes" : "no"],
           ["Trusted", trustedCell(wallet3) === "-" ? undefined : trustedCell(wallet3)],
-          ["Signer", cells[index] === "-" ? undefined : cells[index]]
+          ["Signer", cells[index] === "-" ? undefined : cells[index]],
+          ["Owner", ownerColumn(owners.get(wallet3._id))]
         ]);
         deps.stdout.write(`
 `);
       }
     } else {
-      deps.stdout.write(`${renderTable(["Id", "Wallet", "Address", "Label", "Kind", "Revoked", "Trusted", "Signer"], linkedRows.map((wallet3, index) => [
+      deps.stdout.write(`${renderTable([
+        "Id",
+        "Wallet",
+        "Address",
+        "Label",
+        "Kind",
+        "Revoked",
+        "Trusted",
+        "Signer",
+        ...owners.size > 0 ? ["Owner"] : []
+      ], linkedRows.map((wallet3, index) => [
         wallet3._id,
         wallet3.chain,
         wallet3.address,
@@ -47903,7 +48254,8 @@ ${heading(`Linked wallets (${linkedRows.length})`, style)}
         isTeeRow(wallet3) ? "tee" : "linked",
         wallet3.revokedAt ? "yes" : "no",
         trustedCell(wallet3) === "-" ? symbols(style).missing : trustedCell(wallet3),
-        cells[index] === "-" ? symbols(style).missing : cells[index] ?? symbols(style).missing
+        cells[index] === "-" ? symbols(style).missing : cells[index] ?? symbols(style).missing,
+        ...owners.size > 0 ? [ownerColumn(owners.get(wallet3._id)) ?? symbols(style).missing] : []
       ]), {
         ...tableOptions,
         columns: [
@@ -47914,7 +48266,8 @@ ${heading(`Linked wallets (${linkedRows.length})`, style)}
           { priority: 4 },
           { priority: 1 },
           { priority: 3 },
-          { priority: 6 }
+          { priority: 6 },
+          ...owners.size > 0 ? [{ priority: 7 }] : []
         ]
       })}
 `);
@@ -48206,6 +48559,7 @@ var init_wallets = __esm(() => {
   init_secret_store();
   init_wallet_import();
   init_wallet_import_flow();
+  init_wallet_owner();
   init_key_output();
   TEE_PROFILES = new Set(["ember-tee", "ember-hot"]);
   NONE_HINT = `A wallet marked none has no signer on this machine, so a trade from here cannot sign with it.
@@ -49216,6 +49570,9 @@ async function teeStatusEvm(ctx, parsed, address2) {
           env: deps.env
         });
         report.server = lifecycle.ok ? lifecycle.body : { error: lifecycle.message ?? `HTTP ${lifecycle.status}` };
+        const owner2 = lifecycle.ok ? ownerOf(lifecycle.body) : undefined;
+        if (owner2 !== undefined)
+          report.owner = { ...owner2, here: await ownerHere(deps, owner2, walletId) };
       }
     } catch (error) {
       report.server = { error: error instanceof Error ? error.message : "wallet listing failed" };
@@ -49269,6 +49626,9 @@ async function teeStatusEvm(ctx, parsed, address2) {
 `.trim());
   if (vault?.vaultDestination)
     writeFields(deps, "stdout", [["Vault", vault.vaultDestination]]);
+  const owner = report.owner;
+  if (owner !== undefined)
+    writeFields(deps, "stdout", [["Owner", ownerCell(owner, owner.here)]]);
   const server = report.server;
   if (server?.error)
     notice(deps, "stdout", "warning", `  server        (unavailable: ${server.error})
@@ -49313,6 +49673,7 @@ var init_tee_status_evm = __esm(() => {
   init_trading();
   init_errors2();
   init_store();
+  init_wallet_owner();
   init_swap();
   init_tee_status_wallet();
   init_vault_support();
@@ -49688,7 +50049,7 @@ Then: candle vault promote --from <label> --to-key <prefix>`
     return 1;
   }
   if (json) {
-    deps.stdout.write(`${JSON.stringify({ address: wallet3.address, index, label, keystore: path, state: "local-only" })}
+    deps.stdout.write(`${JSON.stringify({ address: wallet3.address, index, label, keystore: path, state: "local-only", keyOnlyOnThisMachine: true })}
 `);
     return 0;
   }
@@ -49700,6 +50061,7 @@ Then: candle vault promote --from <label> --to-key <prefix>`
   ], "New TEE wallet");
   notice(deps, "stdout", "note", `Sealed to ${path} and verified to restore.
 `.trim());
+  notice(deps, "stdout", "warning", `This wallet's key exists only in ${path} on this machine. If this machine is lost, the wallet cannot be swept. Copy ${path} somewhere safe, or use a vault wallet instead: candle vault new-key --chain solana, then candle vault promote.`);
   notice(deps, "stdout", "warning", `BACK UP THIS FILE AND REMEMBER THE PASSPHRASE. This key exists nowhere else.
 `.trim());
   notice(deps, "stdout", "note", `State: local-only. Next: candle tee enable ${wallet3.address} --vault <your-vault-address>
@@ -50046,6 +50408,9 @@ async function teeStatus(args, ctx) {
         const lifecycle = await readLifecycle(ctx, apiKey, entry2.linkedWalletId);
         if (lifecycle.ok) {
           report.server = lifecycle.body;
+          const owner = ownerOf(lifecycle.body);
+          if (owner !== undefined)
+            report.owner = { ...owner, here: await ownerHere(deps, owner, entry2.linkedWalletId) };
         } else {
           report.server = { error: lifecycle.result.message ?? `HTTP ${lifecycle.result.status}` };
         }
@@ -50113,6 +50478,9 @@ async function teeStatus(args, ctx) {
         ]);
         if (server.evidenceObservedAt)
           writeFields(deps, "stdout", [["Evidence at", formatTime(server.evidenceObservedAt)]]);
+        const owner = report.owner;
+        if (owner !== undefined)
+          writeFields(deps, "stdout", [["Owner", ownerCell(owner, owner.here)]]);
       }
     }
     const balances = report.balances;
@@ -51215,6 +51583,7 @@ var init_tee = __esm(() => {
   init_wallet_import_flow();
   init_wallet_keygen();
   init_wallet_keystore();
+  init_wallet_owner();
   init_swap();
   init_tee_evm();
   init_tee_status_evm();
@@ -51263,11 +51632,34 @@ function launchWarning(keyPrefix, toKey, rows) {
   const wallets2 = rows.map((row) => row.label ?? shortAddress2(row.address));
   return `Warning: key ${keyPrefix} lacks launch:write, so it cannot launch from ${wallets2.join(", ")}.`;
 }
-async function ownerLines(ctx, deviceToken, rows) {
+async function ownerLines(ctx, deviceToken, rows, owners) {
   const lines = [];
   let legacy = false;
+  const name = (row) => row.label ?? shortAddress2(row.address);
+  const plain = (list) => list.map(name).join(", ");
+  const stays = (list) => `stay${list.length === 1 ? "s" : ""}`;
+  const it = (list) => list.length === 1 ? "it" : "them";
+  const known = rows.filter((row) => ownerOf({ owner: owners?.[row.id] }) !== undefined);
+  const unread = rows.filter((row) => !known.includes(row));
+  const groups = new Map;
+  for (const row of known) {
+    const owner = ownerOf({ owner: owners?.[row.id] });
+    if (owner.kind === "per-wallet") {
+      legacy = true;
+      continue;
+    }
+    const key = owner.kind === "unknown" ? "unknown" : owner.state === "active" ? `${keySignerPhrase(owner)}` : owner.state === "superseded" ? `a previous signer of key ${owner.keyPrefix}` : `${keySignerPhrase(owner)} (the key is revoked)`;
+    groups.set(key, [...groups.get(key) ?? [], row]);
+  }
+  for (const [phrase, list] of groups) {
+    if (phrase === "unknown") {
+      lines.push(`Candle cannot tell which signer owns ${plain(list)}.`);
+      continue;
+    }
+    lines.push(`${plain(list)} ${stays(list)} owned by ${phrase}: trade ${it(list)} from the machine that holds that signer.`);
+  }
   const byKey = new Map;
-  for (const row of rows)
+  for (const row of unread)
     byKey.set(row.fromKeyPrefix, [...byKey.get(row.fromKeyPrefix) ?? [], row]);
   for (const [fromKeyPrefix, keyRows] of byKey) {
     const read = await readSigner(ctx, fromKeyPrefix, { deviceToken });
@@ -51275,14 +51667,13 @@ async function ownerLines(ctx, deviceToken, rows) {
     const active = view !== null ? activeSigner(view) : null;
     const onSigner = new Set(view?.wallets?.onSigner?.map((w) => w.id) ?? []);
     const moving = new Set(view?.wallets?.moving?.map((w) => w.id) ?? []);
-    const name = (row) => row.label ?? shortAddress2(row.address);
     const onActive = keyRows.filter((row) => onSigner.has(row.id));
     const onPrevious = keyRows.filter((row) => moving.has(row.id));
     if (onActive.length > 0 && active !== null) {
-      lines.push(`${onActive.map(name).join(", ")} stay${onActive.length === 1 ? "s" : ""} owned by key ${fromKeyPrefix}'s signer ${active.fingerprint}: trade ${onActive.length === 1 ? "it" : "them"} from the machine that holds that signer.`);
+      lines.push(`${plain(onActive)} ${stays(onActive)} owned by key ${fromKeyPrefix}'s signer ${active.fingerprint}: trade ${it(onActive)} from the machine that holds that signer.`);
     }
     if (onPrevious.length > 0) {
-      lines.push(`${onPrevious.map(name).join(", ")} stay${onPrevious.length === 1 ? "s" : ""} owned by a previous signer of key ${fromKeyPrefix}: trade ${onPrevious.length === 1 ? "it" : "them"} from the machine that holds that signer.`);
+      lines.push(`${plain(onPrevious)} ${stays(onPrevious)} owned by a previous signer of key ${fromKeyPrefix}: trade ${it(onPrevious)} from the machine that holds that signer.`);
     }
     if (keyRows.length > onActive.length + onPrevious.length)
       legacy = true;
@@ -51292,6 +51683,15 @@ async function ownerLines(ctx, deviceToken, rows) {
   return lines;
 }
 async function ownerMachine(ctx, deviceToken, wallet3) {
+  const owner = ownerOf(wallet3);
+  if (owner !== undefined) {
+    if (owner.kind === "key-signer") {
+      return owner.state === "active" ? `the machine that holds ${keySignerPhrase(owner)}` : `the machine that holds a previous signer of key ${owner.keyPrefix}`;
+    }
+    if (owner.kind === "per-wallet")
+      return "the machine that promoted it (its per-wallet signer)";
+    return "a machine Candle cannot name (it cannot tell which signer owns this wallet)";
+  }
   if (wallet3.fromKeyPrefix !== undefined) {
     const read = await readSigner(ctx, wallet3.fromKeyPrefix, { deviceToken });
     if (read.ok) {
@@ -51380,7 +51780,8 @@ async function commitRebind(ctx, deviceToken, body, opts) {
         where: await ownerMachine(ctx, deviceToken, {
           id: wallet3.walletId,
           fromKeyPrefix: opts.fromKeyPrefixes[wallet3.walletId],
-          ownerId: wallet3.ownerId
+          ownerId: wallet3.ownerId,
+          owner: opts.owners?.[wallet3.walletId]
         })
       });
     }
@@ -51542,6 +51943,39 @@ ${labelled.map((line) => `  ${line}`).join(`
   }, json);
   return { ok: false, code: 1 };
 }
+function ownerElsewhere(shown) {
+  const target = shown.toKey.keyPrefix;
+  const out = [];
+  for (const row of shown.unchanged) {
+    const owner = ownerOf({ owner: shown.owners?.[row.id] });
+    if (owner === undefined || owner.kind === "unknown")
+      continue;
+    const ownedByTarget = owner.kind === "key-signer" && owner.keyPrefix === target && (shown.toKey.signer ? owner.state === "active" : true);
+    if (ownedByTarget)
+      continue;
+    if (owner.kind === "per-wallet" && !shown.toKey.signer)
+      continue;
+    const name = row.label ?? shortAddress2(row.address);
+    const wallet3 = { id: row.id, label: row.label, address: row.address };
+    let who;
+    let repair;
+    if (owner.kind === "key-signer" && owner.keyPrefix !== target) {
+      who = `key ${owner.keyPrefix}'s signer`;
+      repair = repairLine(target, owner);
+    } else if (owner.kind === "key-signer") {
+      who = `a previous signer of key ${owner.keyPrefix}`;
+      repair = `To trade it from here, run candle keys signer move ${target} on the machine that holds that previous signer.`;
+    } else {
+      who = "its per-wallet signer";
+      repair = `To trade it from here, run candle keys signer move ${target} on the machine that promoted it (its per-wallet signer).`;
+    }
+    out.push({
+      message: `${name} is already bound to ${target} but owned by ${who}. A rebind cannot change that. ${repair}`,
+      suggestion: recoveryLine(wallet3)
+    });
+  }
+  return out;
+}
 async function teeRebind(args, ctx) {
   const { deps, apiUrl, json } = ctx;
   if (!refuseEnvPassphrase2(ctx))
@@ -51590,6 +52024,17 @@ async function teeRebind(args, ctx) {
   const shown = preview.body;
   const moving = shown.rebound;
   if (moving.length === 0) {
+    const elsewhere = ownerElsewhere(shown);
+    if (elsewhere.length > 0) {
+      writeLocalFailure(deps, {
+        code: REBIND_OWNER_ELSEWHERE,
+        message: elsewhere.map((line) => line.message).join(`
+`),
+        suggestion: elsewhere.map((line) => line.suggestion).join(`
+`)
+      }, json);
+      return 1;
+    }
     if (json) {
       deps.stdout.write(`${JSON.stringify({ ...shown, command: "tee rebind" })}
 `);
@@ -51614,7 +52059,8 @@ async function teeRebind(args, ctx) {
         where: await ownerMachine(ctx, deviceToken, {
           id: change.id,
           fromKeyPrefix: fromKeyPrefixes[change.id],
-          ownerId: change.signerQuorumId
+          ownerId: change.signerQuorumId,
+          owner: shown.owners?.[change.id]
         })
       });
     }
@@ -51629,12 +52075,13 @@ async function teeRebind(args, ctx) {
     }
     pinnedSpkiSha256 = targetSigner.spkiSha256;
     ownerSection = ownerChanges.length > 0 ? [
-      `The owner of ${ownerChanges.length === 1 ? "this wallet" : `these ${ownerChanges.length} wallets`} moves to key ${shown.toKey.keyPrefix}'s signer ${targetSigner.fingerprint}, signed here by the current owner. Afterwards ${ownerChanges.length === 1 ? "it trades" : "they trade"} from the machine that holds that signer.`
+      `The owner of ${ownerChanges.length === 1 ? "this wallet" : `these ${ownerChanges.length} wallets`} moves to key ${shown.toKey.keyPrefix}'s signer ${targetSigner.fingerprint}, signed here by the current owner. Afterwards ${ownerChanges.length === 1 ? "it trades" : "they trade"} from the machine that holds that signer.`,
+      `The owner moves to key ${shown.toKey.keyPrefix}'s signer with the binding. Moving these wallets back to a key without a signer will not move the owner back; that needs the machine holding ${shown.toKey.keyPrefix}'s signer.`
     ] : [
       `Already owned by key ${shown.toKey.keyPrefix}'s signer ${targetSigner.fingerprint}; only the binding moves.`
     ];
   } else {
-    ownerSection = await ownerLines(ctx, deviceToken, moving);
+    ownerSection = await ownerLines(ctx, deviceToken, moving, shown.owners);
   }
   const table = renderTable(["line", "label", "address", "from", "allowLaunch"], moving.map((row, i) => [
     String(i + 1),
@@ -51708,7 +52155,7 @@ async function teeRebind(args, ctx) {
     toKeyPrefix: shown.toKey.keyPrefix,
     walletIds: moving.map((row) => row.id),
     expect: Object.fromEntries(moving.map((row) => [row.id, row.fromKeyPrefix]))
-  }, { appId: shown.privyAppId, fromKeyPrefixes, signerSpkiSha256: pinnedSpkiSha256 });
+  }, { appId: shown.privyAppId, fromKeyPrefixes, signerSpkiSha256: pinnedSpkiSha256, owners: shown.owners });
   if (!committed.ok) {
     if ("missing" in committed) {
       writeLocalFailure(deps, missingSignerFailure(committed.missing), json);
@@ -51812,7 +52259,7 @@ async function teeRebinds(args, ctx) {
 `.trim());
   return 0;
 }
-var REBIND_PATH = "/api/v1/agent/tee-wallets/rebind", REBINDS_PATH = "/api/v1/agent/tee-wallets/rebinds", KEYS_PATH = "/api/v1/agent/keys", USAGE_REBIND = "Usage: candle tee rebind <wallet...> --to-key <prefix|label> [--label-prefix <p>] [--json]", USAGE_REBINDS = "Usage: candle tee rebinds [wallet] [--json]", DEVICE_TOKEN_REQUIRED, KEY_PREFIX_RE2, REBIND_NOTHING_PINNED = "Nothing was signed, nothing moved and nothing was pinned.", RELAY_SIGNER_LINE = "The relay signer does not move: trade these wallets from the machine that promoted them.", REBIND_CONFIRM_SPENT = "REBIND_CONFIRM_SPENT", REBIND_OWNERS_CHANGED = "REBIND_OWNERS_CHANGED", PORTAL_REVOKE_LINE = "A device token cannot revoke devices: revoke a device you do not recognise from the portal, with a signed-in session.";
+var REBIND_PATH = "/api/v1/agent/tee-wallets/rebind", REBINDS_PATH = "/api/v1/agent/tee-wallets/rebinds", KEYS_PATH = "/api/v1/agent/keys", USAGE_REBIND = "Usage: candle tee rebind <wallet...> --to-key <prefix|label> [--label-prefix <p>] [--json]", USAGE_REBINDS = "Usage: candle tee rebinds [wallet] [--json]", DEVICE_TOKEN_REQUIRED, KEY_PREFIX_RE2, REBIND_NOTHING_PINNED = "Nothing was signed, nothing moved and nothing was pinned.", RELAY_SIGNER_LINE = "The relay signer does not move: trade these wallets from the machine that promoted them.", REBIND_CONFIRM_SPENT = "REBIND_CONFIRM_SPENT", REBIND_OWNERS_CHANGED = "REBIND_OWNERS_CHANGED", REBIND_OWNER_ELSEWHERE = "REBIND_OWNER_ELSEWHERE", PORTAL_REVOKE_LINE = "A device token cannot revoke devices: revoke a device you do not recognise from the portal, with a signed-in session.";
 var init_tee_rebind = __esm(() => {
   init_args();
   init_client();
@@ -51824,6 +52271,7 @@ var init_tee_rebind = __esm(() => {
   init_render();
   init_secret_store();
   init_promote_support();
+  init_wallet_owner();
   init_keys();
   init_tee();
   DEVICE_TOKEN_REQUIRED = {
@@ -79306,22 +79754,22 @@ class McpServer2 {
       disable: () => registeredResource.update({ enabled: false }),
       enable: () => registeredResource.update({ enabled: true }),
       remove: () => registeredResource.update({ uri: null }),
-      update: (updates) => {
-        if (typeof updates.uri !== "undefined" && updates.uri !== uri) {
+      update: (updates2) => {
+        if (typeof updates2.uri !== "undefined" && updates2.uri !== uri) {
           delete this._registeredResources[uri];
-          if (updates.uri)
-            this._registeredResources[updates.uri] = registeredResource;
+          if (updates2.uri)
+            this._registeredResources[updates2.uri] = registeredResource;
         }
-        if (typeof updates.name !== "undefined")
-          registeredResource.name = updates.name;
-        if (typeof updates.title !== "undefined")
-          registeredResource.title = updates.title;
-        if (typeof updates.metadata !== "undefined")
-          registeredResource.metadata = updates.metadata;
-        if (typeof updates.callback !== "undefined")
-          registeredResource.readCallback = updates.callback;
-        if (typeof updates.enabled !== "undefined")
-          registeredResource.enabled = updates.enabled;
+        if (typeof updates2.name !== "undefined")
+          registeredResource.name = updates2.name;
+        if (typeof updates2.title !== "undefined")
+          registeredResource.title = updates2.title;
+        if (typeof updates2.metadata !== "undefined")
+          registeredResource.metadata = updates2.metadata;
+        if (typeof updates2.callback !== "undefined")
+          registeredResource.readCallback = updates2.callback;
+        if (typeof updates2.enabled !== "undefined")
+          registeredResource.enabled = updates2.enabled;
         this.sendResourceListChanged();
       }
     };
@@ -79338,22 +79786,22 @@ class McpServer2 {
       disable: () => registeredResourceTemplate.update({ enabled: false }),
       enable: () => registeredResourceTemplate.update({ enabled: true }),
       remove: () => registeredResourceTemplate.update({ name: null }),
-      update: (updates) => {
-        if (typeof updates.name !== "undefined" && updates.name !== name2) {
+      update: (updates2) => {
+        if (typeof updates2.name !== "undefined" && updates2.name !== name2) {
           delete this._registeredResourceTemplates[name2];
-          if (updates.name)
-            this._registeredResourceTemplates[updates.name] = registeredResourceTemplate;
+          if (updates2.name)
+            this._registeredResourceTemplates[updates2.name] = registeredResourceTemplate;
         }
-        if (typeof updates.title !== "undefined")
-          registeredResourceTemplate.title = updates.title;
-        if (typeof updates.template !== "undefined")
-          registeredResourceTemplate.resourceTemplate = updates.template;
-        if (typeof updates.metadata !== "undefined")
-          registeredResourceTemplate.metadata = updates.metadata;
-        if (typeof updates.callback !== "undefined")
-          registeredResourceTemplate.readCallback = updates.callback;
-        if (typeof updates.enabled !== "undefined")
-          registeredResourceTemplate.enabled = updates.enabled;
+        if (typeof updates2.title !== "undefined")
+          registeredResourceTemplate.title = updates2.title;
+        if (typeof updates2.template !== "undefined")
+          registeredResourceTemplate.resourceTemplate = updates2.template;
+        if (typeof updates2.metadata !== "undefined")
+          registeredResourceTemplate.metadata = updates2.metadata;
+        if (typeof updates2.callback !== "undefined")
+          registeredResourceTemplate.readCallback = updates2.callback;
+        if (typeof updates2.enabled !== "undefined")
+          registeredResourceTemplate.enabled = updates2.enabled;
         this.sendResourceListChanged();
       }
     };
@@ -79375,22 +79823,22 @@ class McpServer2 {
       disable: () => registeredPrompt.update({ enabled: false }),
       enable: () => registeredPrompt.update({ enabled: true }),
       remove: () => registeredPrompt.update({ name: null }),
-      update: (updates) => {
-        if (typeof updates.name !== "undefined" && updates.name !== name2) {
+      update: (updates2) => {
+        if (typeof updates2.name !== "undefined" && updates2.name !== name2) {
           delete this._registeredPrompts[name2];
-          if (updates.name)
-            this._registeredPrompts[updates.name] = registeredPrompt;
+          if (updates2.name)
+            this._registeredPrompts[updates2.name] = registeredPrompt;
         }
-        if (typeof updates.title !== "undefined")
-          registeredPrompt.title = updates.title;
-        if (typeof updates.description !== "undefined")
-          registeredPrompt.description = updates.description;
-        if (typeof updates.argsSchema !== "undefined")
-          registeredPrompt.argsSchema = objectFromShape(updates.argsSchema);
-        if (typeof updates.callback !== "undefined")
-          registeredPrompt.callback = updates.callback;
-        if (typeof updates.enabled !== "undefined")
-          registeredPrompt.enabled = updates.enabled;
+        if (typeof updates2.title !== "undefined")
+          registeredPrompt.title = updates2.title;
+        if (typeof updates2.description !== "undefined")
+          registeredPrompt.description = updates2.description;
+        if (typeof updates2.argsSchema !== "undefined")
+          registeredPrompt.argsSchema = objectFromShape(updates2.argsSchema);
+        if (typeof updates2.callback !== "undefined")
+          registeredPrompt.callback = updates2.callback;
+        if (typeof updates2.enabled !== "undefined")
+          registeredPrompt.enabled = updates2.enabled;
         this.sendPromptListChanged();
       }
     };
@@ -79421,31 +79869,31 @@ class McpServer2 {
       disable: () => registeredTool.update({ enabled: false }),
       enable: () => registeredTool.update({ enabled: true }),
       remove: () => registeredTool.update({ name: null }),
-      update: (updates) => {
-        if (typeof updates.name !== "undefined" && updates.name !== name2) {
-          if (typeof updates.name === "string") {
-            validateAndWarnToolName2(updates.name);
+      update: (updates2) => {
+        if (typeof updates2.name !== "undefined" && updates2.name !== name2) {
+          if (typeof updates2.name === "string") {
+            validateAndWarnToolName2(updates2.name);
           }
           delete this._registeredTools[name2];
-          if (updates.name)
-            this._registeredTools[updates.name] = registeredTool;
+          if (updates2.name)
+            this._registeredTools[updates2.name] = registeredTool;
         }
-        if (typeof updates.title !== "undefined")
-          registeredTool.title = updates.title;
-        if (typeof updates.description !== "undefined")
-          registeredTool.description = updates.description;
-        if (typeof updates.paramsSchema !== "undefined")
-          registeredTool.inputSchema = objectFromShape(updates.paramsSchema);
-        if (typeof updates.outputSchema !== "undefined")
-          registeredTool.outputSchema = objectFromShape(updates.outputSchema);
-        if (typeof updates.callback !== "undefined")
-          registeredTool.handler = updates.callback;
-        if (typeof updates.annotations !== "undefined")
-          registeredTool.annotations = updates.annotations;
-        if (typeof updates._meta !== "undefined")
-          registeredTool._meta = updates._meta;
-        if (typeof updates.enabled !== "undefined")
-          registeredTool.enabled = updates.enabled;
+        if (typeof updates2.title !== "undefined")
+          registeredTool.title = updates2.title;
+        if (typeof updates2.description !== "undefined")
+          registeredTool.description = updates2.description;
+        if (typeof updates2.paramsSchema !== "undefined")
+          registeredTool.inputSchema = objectFromShape(updates2.paramsSchema);
+        if (typeof updates2.outputSchema !== "undefined")
+          registeredTool.outputSchema = objectFromShape(updates2.outputSchema);
+        if (typeof updates2.callback !== "undefined")
+          registeredTool.handler = updates2.callback;
+        if (typeof updates2.annotations !== "undefined")
+          registeredTool.annotations = updates2.annotations;
+        if (typeof updates2._meta !== "undefined")
+          registeredTool._meta = updates2._meta;
+        if (typeof updates2.enabled !== "undefined")
+          registeredTool.enabled = updates2.enabled;
         this.sendToolListChanged();
       }
     };
@@ -79786,6 +80234,7 @@ START HERE — fifteen tools need NO credential. Call these first to confirm the
   candle_get_perp_candles public cached candles for a perp market, dex:COIN included
   candle_get_perp_market one perp market with the public Candle agents long and short in it
   candle_get_plans        every plan's price, fees, limits and what it can do; quote these, never from memory
+  candle_updates          recent verified Candle product updates from candle.tv/updates.json (filter by surface, tier, limit)
 
 COVERAGE — read this before you treat an error as a broken server.
 candle_get_feed indexes the wider market (pump.fun, pons.family and other external launchpads).
@@ -82923,6 +83372,10 @@ var ENVIRONMENT = [
     description: "hacc base URL for the strategy lab and signal records (default https://api.hacc.fun); HTTPS only"
   },
   {
+    name: "CANDLE_UPDATES_URL",
+    description: "Product updates JSON feed URL (default https://candle.tv/updates.json); HTTPS only"
+  },
+  {
     name: "CANDLE_X402_NETWORK",
     description: "The network per-use x402 payments are made on: mainnet (default) or devnet, for tests"
   },
@@ -84193,8 +84646,8 @@ var HELP = {
         description: "Approve (or reject) a key's signer request with the device token; type the full fingerprint the trading machine printed"
       },
       {
-        invocation: "  move <prefix|label> [--to-key <prefix|label>]",
-        description: "On the machine holding a wallet's current signer: move every wallet on the key onto its active signer (legacy per-wallet ones too). --to-key moves a revoked key's wallets to a live key (device token). Resumable"
+        invocation: "  move <prefix|label> [--to-key <prefix|label>] [--dry-run] [--strict]",
+        description: "On the machine holding a wallet's current signer: move every wallet on the key onto its active signer (legacy per-wallet ones, and wallets lent to another key and returned, too). --to-key moves a revoked key's wallets to a live key (device token). --dry-run lists each wallet as would move, already on the signer, or not on this machine (with its owner), and signs, relays and deletes nothing. --strict exits 1 when any wallet is not on this machine. Resumable"
       },
       {
         invocation: "wallets <prefix>",
@@ -84514,7 +84967,7 @@ var HELP = {
       },
       {
         invocation: "rebind <wallet...> --to-key <prefix|label> [--label-prefix <p>]",
-        description: "Move TEE wallets to another key on this account, which is how a key gets TEE wallets. Name them, or --label-prefix for every wallet whose label starts with it (owner only; funds do not move)"
+        description: "Move TEE wallets to another key on this account, which is how a key gets TEE wallets. Name them, or --label-prefix for every wallet whose label starts with it (owner only; funds do not move). Onto a key with a signer the owner moves with the binding; moving a wallet back to a key without one moves only the binding. See https://docs.candle.tv/developers/cli-custody#lending-wallets-between-keys"
       },
       { invocation: "rebinds [wallet]", description: "List TEE wallet rebinds for this account (owner only)" },
       {
@@ -84531,7 +84984,7 @@ var HELP = {
       },
       {
         invocation: "  signer status --key <prefix|label>",
-        description: "Read the server signer state once without generating a pair or requesting approval. --json prints one value; on the requesting machine it includes the cached code and URL while that request is live"
+        description: "Read the server signer state once without generating a pair or requesting approval. With the device token (the owner's profile) it reads any key on the account, not only this machine's. --json prints one value; on the requesting machine it includes the cached code and URL while that request is live"
       },
       {
         invocation: "  signer remove --key <prefix|label>",
@@ -84693,6 +85146,23 @@ var HELP = {
     ],
     examples: ["candle update", "candle update --check", "candle update --to cli-v0.11.0"],
     env: ["CANDLE_NO_UPDATE_NOTIFIER"]
+  },
+  updates: {
+    group: "Maintain",
+    intro: "Read recent verified Candle product updates",
+    summary: "Show recent Candle product updates from candle.tv/updates.json",
+    description: "Fetches published product updates from https://candle.tv/updates.json with no credentials required. Filter by surface or audience with --surface and cap results with --limit, or pass --json for structured output.",
+    usage: ["candle updates [--limit <n>] [--surface <name>] [--json]"],
+    rows: [],
+    flags: [
+      { invocation: "--limit <n>", description: "Maximum number of updates to show (1 to 50; default 10)" },
+      {
+        invocation: "--surface <name>",
+        description: "Filter by surface or audience: all, traders, developers, agents, web, cli, mcp, or tui"
+      }
+    ],
+    examples: ["candle updates", "candle updates --surface cli --limit 5", "candle updates --json"],
+    env: ["CANDLE_UPDATES_URL"]
   },
   verify: {
     group: "Maintain",
@@ -85163,6 +85633,7 @@ var TOOL_CLASSES = {
   candle_get_perp_candles: READ,
   candle_get_perp_market: READ,
   candle_get_plans: READ,
+  candle_updates: READ,
   candle_get_wallets: READ,
   candle_get_trading_wallets: READ,
   candle_get_spendable_balances: READ,
@@ -92261,11 +92732,12 @@ function rebindJson(input, chain2) {
 }
 
 // src/commands/key-signer.ts
+init_wallet_owner();
 init_key_output();
 init_keys();
 init_tee_rebind();
 var USAGE_TEE_SIGNER = "Usage: candle tee signer new --key <prefix|label> [--out <pem>] [--force] [--no-wait] [--json] | candle tee signer status --key <prefix|label> [--json] | candle tee signer remove --key <prefix|label> [--json]";
-var USAGE_KEYS_SIGNER = "Usage: candle keys signer approve <code> --key <prefix|label> [--reject] | candle keys signer move <prefix|label> [--to-key <prefix|label>] [--json]";
+var USAGE_KEYS_SIGNER = "Usage: candle keys signer approve <code> --key <prefix|label> [--reject] | candle keys signer move <prefix|label> [--to-key <prefix|label>] [--dry-run] [--strict] [--json]";
 var SIGNER_POLL_MS = 5000;
 var DEVICE_TOKEN_BESIDE_SIGNER_LINE = "Warning: this machine holds a device token as well as a key signer. A machine with both can approve its own signer request. Do not leave the trading machine logged in. If you signed in for a move, run candle auth logout --profile <that profile> here, and approve from the owner's machine.";
 function deviceTokenBesideSignerDetail(args) {
@@ -92559,17 +93031,39 @@ async function teeSignerStatus(args, ctx) {
   }
   await printIdentity(ctx);
   const apiKey = await resolveApiKey(deps, ctx.profile);
-  if (!apiKey) {
+  const deviceToken = await resolveDeviceToken(deps, ctx.profile);
+  if (!apiKey && !deviceToken) {
     writeScreenLocalFailure(deps, { code: "NO_API_KEY", message: "tee signer status needs this key's API key." }, json);
     return 1;
   }
-  const read = await readSigner(ctx, "self", { apiKey });
-  if (!read.ok)
-    return writeSignerReadFailure(ctx, read);
-  const view = read.body;
   const keyRaw = parsed.values["--key"];
-  if (keyRaw !== view.keyPrefix && keyRaw !== view.keyLabel) {
-    writeScreenLocalFailure(deps, { code: "KEY_SIGNER_KEY_MISMATCH", message: `This API key is ${view.keyPrefix}, not ${keyRaw}.` }, json);
+  let view;
+  const own = apiKey ? await readSigner(ctx, "self", { apiKey }) : null;
+  if (own !== null && !own.ok && !deviceToken)
+    return writeSignerReadFailure(ctx, own);
+  const ownView = own?.ok ? own.body : null;
+  if (ownView !== null && (keyRaw === ownView.keyPrefix || keyRaw === ownView.keyLabel)) {
+    view = ownView;
+  } else if (deviceToken) {
+    const target = await resolveTargetKey(ctx, deviceToken, keyRaw, { codePrefix: "KEY_SIGNER" });
+    if (!target.ok)
+      return target.code;
+    const other = await readSigner(ctx, target.keyPrefix, { deviceToken });
+    if (!other.ok) {
+      if (other.status === 404 && other.code === undefined) {
+        writeScreenLocalFailure(deps, unsupported, json);
+        return 1;
+      }
+      writeScreenFailure(deps, other, { apiUrl: ctx.apiUrl, authType: "device" }, json);
+      return 1;
+    }
+    view = other.body;
+  } else {
+    writeScreenLocalFailure(deps, {
+      code: "KEY_SIGNER_KEY_MISMATCH",
+      message: `This API key is ${ownView?.keyPrefix}, not ${keyRaw}.`,
+      suggestion: "Use the device token (the owner's profile) to read another key's signer."
+    }, json);
     return 1;
   }
   const locals = await localKeySigners(deps, view.keyPrefix);
@@ -92616,6 +93110,7 @@ async function writeOut(ctx, out, entry2) {
 function reportApproved(ctx, view, entry2, how) {
   const { deps, json } = ctx;
   const { onSigner, legacy, moving } = view.wallets;
+  const foreign = view.wallets.foreign ?? [];
   if (json) {
     deps.stdout.write(`${JSON.stringify({
       ok: true,
@@ -92631,7 +93126,8 @@ function reportApproved(ctx, view, entry2, how) {
       wallets: {
         onSigner: onSigner.map((w) => w.id),
         legacy: legacy.map((w) => w.id),
-        moving: moving.map((w) => w.id)
+        moving: moving.map((w) => w.id),
+        ...foreign.length > 0 ? { foreign: foreign.map((w) => w.id) } : {}
       }
     })}
 `);
@@ -92646,6 +93142,9 @@ function reportApproved(ctx, view, entry2, how) {
   }
   if (legacy.length > 0) {
     lines.push(`${plural2(legacy.length, "wallet")} keep${legacy.length === 1 ? "s" : ""} a per-wallet signer on the machine that promoted ${legacy.length === 1 ? "it" : "them"} until candle keys signer move ${entry2.keyPrefix} runs there: ${legacy.map(name).join(", ")}`);
+  }
+  if (foreign.length > 0) {
+    lines.push(`${plural2(foreign.length, "wallet")} ${foreign.length === 1 ? "is" : "are"} bound to this key but owned by another key's signer, and ${foreign.length === 1 ? "trades" : "trade"} only from the machine holding it until candle keys signer move ${entry2.keyPrefix} runs there: ${foreign.map(name).join(", ")}`);
   }
   writeSuccess(deps, "stdout", "Key signer approved");
   writeFields(deps, "stdout", [
@@ -92800,9 +93299,56 @@ async function keysSignerApprove(args, ctx) {
     notice(deps, "stdout", "warning", `${plural2(moving, "wallet")} ${moving === 1 ? "is" : "are"} moving: ${moving === 1 ? "it keeps" : "they keep"} trading from the machine holding the previous signer until candle keys signer move ${keyPrefix} runs there.`);
   return 0;
 }
+function ownedBy(owner) {
+  if (owner?.kind === "key-signer")
+    return `owned by ${keySignerPhrase(owner)}`;
+  if (owner?.kind === "per-wallet")
+    return "owned by a per-wallet signer";
+  return "owned by a signer this machine does not hold";
+}
+function reportDryRun(ctx, report) {
+  const { deps, json } = ctx;
+  const would = report.outcomes.filter((o) => o.state === "would-move");
+  const notHere = report.outcomes.filter((o) => o.state === "not-here");
+  const exit = report.strict && notHere.length > 0 ? 1 : 0;
+  if (json) {
+    deps.stdout.write(`${JSON.stringify({
+      ok: exit === 0,
+      command: "keys signer move",
+      dryRun: true,
+      keyPrefix: report.source,
+      target: report.target,
+      wouldMove: would.map((o) => o.walletId),
+      alreadyOnSigner: report.onSigner.map((o) => o.walletId),
+      notOnThisMachine: notHere.map((o) => o.walletId),
+      owners: Object.fromEntries(notHere.flatMap((o) => o.owner ? [[o.walletId, o.owner]] : []))
+    })}
+`);
+    return exit;
+  }
+  writeFields(deps, "stdout", [
+    ["Key", report.source],
+    ["Fingerprint", report.target.fingerprint],
+    ["Would move", would.length],
+    ["Already on the signer", report.onSigner.length],
+    ["Not on this machine", notHere.length]
+  ], "Signer move (dry run, nothing signed or changed)");
+  const label = (o) => o.label ?? o.walletId;
+  for (const o of would)
+    notice(deps, "stdout", "note", `would move ${label(o)}`);
+  for (const o of report.onSigner)
+    notice(deps, "stdout", "note", `already on the signer: ${label(o)}`);
+  for (const o of notHere)
+    notice(deps, "stdout", "warning", `not on this machine (${ownedBy(o.owner)}): ${label(o)}`);
+  return exit;
+}
 async function keysSignerMove(args, ctx) {
   const { deps, json } = ctx;
-  const parsed = parseArgs(args, { valueFlags: ["--to-key"], keyPrefixValueFlags: ["--to-key"] });
+  const parsed = parseArgs(args, {
+    valueFlags: ["--to-key"],
+    keyPrefixValueFlags: ["--to-key"],
+    booleanFlags: ["--dry-run", "--strict"]
+  });
   if ("error" in parsed) {
     writeScreenUsageFailure(deps, `${parsed.error}. ${USAGE_KEYS_SIGNER}`, json);
     return 2;
@@ -92813,6 +93359,12 @@ async function keysSignerMove(args, ctx) {
     return 2;
   }
   const toKeyRaw = parsed.values["--to-key"];
+  const dryRun = parsed.booleans.has("--dry-run");
+  const strict = parsed.booleans.has("--strict");
+  if (dryRun && toKeyRaw !== undefined) {
+    writeScreenUsageFailure(deps, `--dry-run previews the move onto the key's own signer. To preview a move to another key, run candle tee rebind, which shows the preview before it asks. ${USAGE_KEYS_SIGNER}`, json);
+    return 2;
+  }
   await printIdentity(ctx);
   const apiKey = await resolveApiKey(deps, ctx.profile);
   const deviceToken = await resolveDeviceToken(deps, ctx.profile);
@@ -92858,7 +93410,7 @@ async function keysSignerMove(args, ctx) {
       writeScreenLocalFailure(deps, DEVICE_TOKEN_REQUIRED, json);
       return 1;
     }
-    return moveToLiveKey(ctx, deviceToken, source2, toKeyRaw);
+    return moveToLiveKey(ctx, deviceToken, source2, toKeyRaw, strict);
   }
   const read = await readSigner(ctx, "apiKey" in auth ? "self" : source2, auth);
   if (!read.ok)
@@ -92879,10 +93431,29 @@ async function keysSignerMove(args, ctx) {
   }
   const outcomes = [];
   const used = [];
-  for (const wallet3 of [...view.wallets.legacy, ...view.wallets.moving]) {
+  const candidates = [...view.wallets.legacy, ...view.wallets.moving, ...view.wallets.foreign ?? []];
+  if (dryRun) {
+    for (const wallet3 of candidates) {
+      const signer = await localSignerFor(deps, wallet3.id, wallet3.signerQuorumId);
+      outcomes.push({
+        walletId: wallet3.id,
+        label: wallet3.label ?? null,
+        state: signer === null ? "not-here" : "would-move",
+        ...signer === null ? { owner: ownerOf(wallet3) } : {}
+      });
+    }
+    return reportDryRun(ctx, {
+      source: source2,
+      target: { keyPrefix: source2, fingerprint: active.fingerprint },
+      onSigner: view.wallets.onSigner.map((w) => ({ walletId: w.id, label: w.label ?? null })),
+      outcomes,
+      strict
+    });
+  }
+  for (const wallet3 of candidates) {
     const signer = await localSignerFor(deps, wallet3.id, wallet3.signerQuorumId);
     if (signer === null) {
-      outcomes.push({ walletId: wallet3.id, label: wallet3.label ?? null, state: "not-here" });
+      outcomes.push({ walletId: wallet3.id, label: wallet3.label ?? null, state: "not-here", owner: ownerOf(wallet3) });
       continue;
     }
     const relayed = await relayOwner(ctx, wallet3.id, auth, signOwnerChange(signer.pem, {
@@ -92923,10 +93494,11 @@ async function keysSignerMove(args, ctx) {
     target: { keyPrefix: source2, fingerprint: active.fingerprint },
     alreadyOn: view.wallets.onSigner.length,
     outcomes,
-    cleanup
+    cleanup,
+    strict
   });
 }
-async function moveToLiveKey(ctx, deviceToken, source2, toKeyRaw) {
+async function moveToLiveKey(ctx, deviceToken, source2, toKeyRaw, strict = false) {
   const { deps, json } = ctx;
   const target = await resolveTargetKey(ctx, deviceToken, toKeyRaw, { codePrefix: "KEY_SIGNER" });
   if (!target.ok)
@@ -92997,7 +93569,8 @@ async function moveToLiveKey(ctx, deviceToken, source2, toKeyRaw) {
     target: { keyPrefix: target.keyPrefix, fingerprint: toKey?.signer?.fingerprint ?? null },
     alreadyOn: 0,
     outcomes,
-    cleanup
+    cleanup,
+    strict
   });
 }
 async function accountOwners(ctx, creds) {
@@ -93106,7 +93679,7 @@ function reportMove(ctx, report) {
   const count2 = (state) => report.outcomes.filter((o) => o.state === state);
   const failed = count2("failed");
   const notHere = count2("not-here");
-  const exit = failed.length > 0 ? 1 : 0;
+  const exit = failed.length > 0 || report.strict === true && notHere.length > 0 ? 1 : 0;
   if (json) {
     deps.stdout.write(`${JSON.stringify({
       ok: exit === 0,
@@ -93139,7 +93712,7 @@ function reportMove(ctx, report) {
       lines.push(`  ${o.label ?? o.walletId}: ${o.code} ${o.message ?? ""}`);
   }
   if (notHere.length > 0) {
-    lines.push(`${plural2(notHere.length, "wallet")} ${notHere.length === 1 ? "is" : "are"} owned by a signer this machine does not hold; run this on the machine that holds it: ${notHere.map((o) => o.label ?? o.walletId).join(", ")}`);
+    lines.push(`${plural2(notHere.length, "wallet")} ${notHere.length === 1 ? "is" : "are"} owned by a signer this machine does not hold; run this on the machine that holds it: ${notHere.map((o) => `${o.label ?? o.walletId}${o.owner ? ` (${ownedBy(o.owner)})` : ""}`).join(", ")}`);
   }
   for (const slot of report.cleanup.deleted)
     lines.push(`Deleted ${slot}: no wallet is left on it.`);
@@ -97425,7 +97998,7 @@ function isHaccAlphaExportFormat2(value) {
 function resolveHaccApiUrl2(env) {
   return env.CANDLE_HACC_URL?.trim() || env.HACC_API_URL?.trim() || undefined;
 }
-function isRecord4(value) {
+function isRecord5(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function assertChain2(chain2, label = "chain") {
@@ -97483,7 +98056,7 @@ function tryDecodeBase64Json2(raw2) {
   if (trimmed.startsWith("{")) {
     try {
       const parsed = JSON.parse(trimmed);
-      return isRecord4(parsed) ? parsed : null;
+      return isRecord5(parsed) ? parsed : null;
     } catch {
       return null;
     }
@@ -97491,7 +98064,7 @@ function tryDecodeBase64Json2(raw2) {
   try {
     const decoded = typeof Buffer !== "undefined" ? Buffer.from(trimmed, "base64").toString("utf8") : atob(trimmed.replace(/-/g, "+").replace(/_/g, "/"));
     const parsed = JSON.parse(decoded);
-    return isRecord4(parsed) ? parsed : null;
+    return isRecord5(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -97515,7 +98088,7 @@ async function parseX402Offer2(response, url, method) {
       body = rawText;
     }
   }
-  const offer = tryDecodeBase64Json2(paymentRequiredHeader) ?? (isRecord4(body) ? body : null);
+  const offer = tryDecodeBase64Json2(paymentRequiredHeader) ?? (isRecord5(body) ? body : null);
   return {
     status: 402,
     url,
@@ -97527,7 +98100,7 @@ async function parseX402Offer2(response, url, method) {
   };
 }
 function paymentErrorFromOffer2(offer) {
-  const body = isRecord4(offer.body) ? offer.body : null;
+  const body = isRecord5(offer.body) ? offer.body : null;
   const code = body && typeof body.code === "string" ? body.code : "PAYMENT_REQUIRED";
   const message = body && typeof body.error === "string" ? body.error : body && typeof body.message === "string" ? body.message : "Payment required (HTTP 402). Supply onPaymentRequired to pay via x402.";
   return new PaymentRequiredError2(message, offer, code);
@@ -97563,12 +98136,12 @@ function parseSignalStreamPayload2(eventName, rawData, eventId) {
       parsed = trimmed;
     }
   }
-  const kind = (eventName && eventName !== "message" ? eventName : isRecord4(parsed) && typeof parsed.type === "string" ? parsed.type : isRecord4(parsed) && typeof parsed.event === "string" ? parsed.event : undefined)?.toLowerCase();
+  const kind = (eventName && eventName !== "message" ? eventName : isRecord5(parsed) && typeof parsed.type === "string" ? parsed.type : isRecord5(parsed) && typeof parsed.event === "string" ? parsed.event : undefined)?.toLowerCase();
   if (kind === "ping" || kind === "heartbeat") {
     return { type: kind, ...eventId ? { id: eventId } : {}, ...parsed !== undefined ? { raw: parsed } : {} };
   }
   if (kind === "gap") {
-    const rec = isRecord4(parsed) ? parsed : { detail: parsed };
+    const rec = isRecord5(parsed) ? parsed : { detail: parsed };
     return {
       type: "gap",
       ...eventId ? { id: eventId } : {},
@@ -97580,15 +98153,15 @@ function parseSignalStreamPayload2(eventName, rawData, eventId) {
     };
   }
   if (kind === "error") {
-    const message = isRecord4(parsed) && typeof parsed.error === "string" ? parsed.error : isRecord4(parsed) && typeof parsed.message === "string" ? parsed.message : typeof parsed === "string" && parsed.length > 0 ? parsed : "Signal stream error.";
+    const message = isRecord5(parsed) && typeof parsed.error === "string" ? parsed.error : isRecord5(parsed) && typeof parsed.message === "string" ? parsed.message : typeof parsed === "string" && parsed.length > 0 ? parsed : "Signal stream error.";
     return { type: "error", ...eventId ? { id: eventId } : {}, message, raw: parsed };
   }
-  if (kind === "snapshot" || isRecord4(parsed) && Array.isArray(parsed.signals)) {
-    const signals = isRecord4(parsed) && Array.isArray(parsed.signals) ? parsed.signals.filter(isRecord4) : [];
+  if (kind === "snapshot" || isRecord5(parsed) && Array.isArray(parsed.signals)) {
+    const signals = isRecord5(parsed) && Array.isArray(parsed.signals) ? parsed.signals.filter(isRecord5) : [];
     return { type: "snapshot", ...eventId ? { id: eventId } : {}, signals };
   }
-  if (isRecord4(parsed)) {
-    const signal = isRecord4(parsed.signal) ? parsed.signal : parsed;
+  if (isRecord5(parsed)) {
+    const signal = isRecord5(parsed.signal) ? parsed.signal : parsed;
     const id = eventId ?? (typeof signal.id === "string" || typeof signal.id === "number" ? String(signal.id) : typeof parsed.id === "string" || typeof parsed.id === "number" ? String(parsed.id) : undefined);
     return { type: "signal", ...id ? { id } : {}, signal };
   }
@@ -97696,7 +98269,7 @@ async function* parseNdjsonStream2(body) {
         } catch {
           throw new HaccApiError2("Malformed NDJSON row in alpha export.", 200, "BAD_RESPONSE", trimmed);
         }
-        if (!isRecord4(parsed)) {
+        if (!isRecord5(parsed)) {
           throw new HaccApiError2("Expected JSON object row in alpha export.", 200, "BAD_RESPONSE", parsed);
         }
         yield parsed;
@@ -97711,7 +98284,7 @@ async function* parseNdjsonStream2(body) {
       } catch {
         throw new HaccApiError2("Malformed NDJSON row in alpha export.", 200, "BAD_RESPONSE", tail);
       }
-      if (!isRecord4(parsed)) {
+      if (!isRecord5(parsed)) {
         throw new HaccApiError2("Expected JSON object row in alpha export.", 200, "BAD_RESPONSE", parsed);
       }
       yield parsed;
@@ -97805,11 +98378,11 @@ function createHaccClient2(options) {
       return;
     });
     if (!response.ok) {
-      const code = isRecord4(received) && typeof received.code === "string" ? received.code : `HTTP_${response.status}`;
-      const message = isRecord4(received) && typeof received.error === "string" ? received.error : isRecord4(received) && typeof received.message === "string" ? received.message : `hacc request failed (${response.status}).`;
+      const code = isRecord5(received) && typeof received.code === "string" ? received.code : `HTTP_${response.status}`;
+      const message = isRecord5(received) && typeof received.error === "string" ? received.error : isRecord5(received) && typeof received.message === "string" ? received.message : `hacc request failed (${response.status}).`;
       throw new HaccApiError2(message, response.status, code, received);
     }
-    if (!isRecord4(received)) {
+    if (!isRecord5(received)) {
       throw new HaccApiError2("hacc returned an unreadable JSON response.", response.status, "BAD_RESPONSE", received);
     }
     return received;
@@ -97857,14 +98430,14 @@ function createHaccClient2(options) {
         fn?.();
       };
       const onMessage = (rawEvent) => {
-        const data = isRecord4(rawEvent) && "data" in rawEvent ? rawEvent.data : rawEvent;
+        const data = isRecord5(rawEvent) && "data" in rawEvent ? rawEvent.data : rawEvent;
         const text3 = typeof data === "string" ? data : data instanceof Uint8Array ? new TextDecoder().decode(data) : String(data ?? "");
         const parsed = parseSignalStreamPayload2(undefined, text3);
         if (parsed)
           push(parsed);
       };
       const onError = (err) => {
-        const message = isRecord4(err) && typeof err.message === "string" ? err.message : "Signal WebSocket connection error.";
+        const message = isRecord5(err) && typeof err.message === "string" ? err.message : "Signal WebSocket connection error.";
         push({ __done: true, error: new HaccApiError2(message, 0, "WEBSOCKET_ERROR") });
       };
       const onClose = () => {
@@ -97946,8 +98519,8 @@ function createHaccClient2(options) {
         const received = await response.json().catch(() => {
           return;
         });
-        const code = isRecord4(received) && typeof received.code === "string" ? received.code : `HTTP_${response.status}`;
-        const message = isRecord4(received) && typeof received.error === "string" ? received.error : `Signal stream failed (${response.status}).`;
+        const code = isRecord5(received) && typeof received.code === "string" ? received.code : `HTTP_${response.status}`;
+        const message = isRecord5(received) && typeof received.error === "string" ? received.error : `Signal stream failed (${response.status}).`;
         throw new HaccApiError2(message, response.status, code, received);
       }
       if (!response.body) {
@@ -98193,8 +98766,8 @@ function createHaccClient2(options) {
           const received = await response.json().catch(() => {
             return;
           });
-          const code = isRecord4(received) && typeof received.code === "string" ? received.code : `HTTP_${response.status}`;
-          const message = isRecord4(received) && typeof received.error === "string" ? received.error : `Alpha export failed (${response.status}).`;
+          const code = isRecord5(received) && typeof received.code === "string" ? received.code : `HTTP_${response.status}`;
+          const message = isRecord5(received) && typeof received.error === "string" ? received.error : `Alpha export failed (${response.status}).`;
           throw new HaccApiError2(message, response.status, code, received);
         }
         const contentType = response.headers.get("content-type") ?? (format === "parquet" ? "application/octet-stream" : "application/x-ndjson");
@@ -98220,7 +98793,7 @@ function createHaccClient2(options) {
                   if (!trimmed)
                     continue;
                   const parsed = JSON.parse(trimmed);
-                  if (isRecord4(parsed))
+                  if (isRecord5(parsed))
                     yield parsed;
                 }
               }();
@@ -100321,6 +100894,7 @@ init_human_output();
 init_presentation();
 init_profiles();
 init_render();
+init_wallet_owner();
 init_key_output();
 var NO_API_KEY4 = {
   code: "NO_API_KEY",
@@ -100389,6 +100963,12 @@ async function keysWalletsList(args, ctx) {
     { priority: 4 },
     { priority: 1, id: true }
   ]);
+  for (const w of body.wallets) {
+    const owner = ownerOf(w);
+    if (owner === undefined)
+      continue;
+    notice(deps, "stdout", "note", `owner ${w.label ?? w.linkedWalletId}: ${ownerCell(owner, await ownerHere(deps, owner, w.linkedWalletId))}`);
+  }
   return 0;
 }
 async function keysWalletsSet(args, ctx) {
@@ -103644,6 +104224,7 @@ var MCP_TOOL_NAMES = [
   "candle_get_perp_candles",
   "candle_get_perp_market",
   "candle_get_plans",
+  "candle_updates",
   "candle_report_activity",
   "candle_trade",
   "candle_trade_execute",
@@ -103742,7 +104323,8 @@ var READ_ONLY_TOOL_NAMES = [
   "candle_get_perp_market",
   "candle_holder_exit",
   "candle_resolve_token",
-  "candle_get_plans"
+  "candle_get_plans",
+  "candle_updates"
 ];
 var CREDENTIAL_ENV_NAMES = [
   "CANDLE_API_KEY_FILE",
@@ -106212,16 +106794,16 @@ function perpsRiskProblem2(t) {
   return null;
 }
 function perpsRiskFromLimits2(body) {
-  const record6 = isRecord5(body) ? body : {};
+  const record6 = isRecord6(body) ? body : {};
   const reported = "perpsRisk" in record6 || "perpsRiskEffective" in record6;
-  const stored = isRecord5(record6.perpsRisk) ? pickSettings2(record6.perpsRisk) : null;
+  const stored = isRecord6(record6.perpsRisk) ? pickSettings2(record6.perpsRisk) : null;
   if (!reported)
     return {
       thresholds: { ...HYPERLIQUID_RISK_DEFAULTS2, source: "defaults (server did not report)" },
       stored,
       unifiedAccounts: record6.unifiedAccounts === true
     };
-  const effective = isRecord5(record6.perpsRiskEffective) ? effectivePerpsRisk2(pickSettings2(record6.perpsRiskEffective)) : effectivePerpsRisk2(stored);
+  const effective = isRecord6(record6.perpsRiskEffective) ? effectivePerpsRisk2(pickSettings2(record6.perpsRiskEffective)) : effectivePerpsRisk2(stored);
   if (perpsRiskProblem2(effective) !== null)
     return {
       thresholds: { ...HYPERLIQUID_RISK_DEFAULTS2, source: "defaults (server did not report)" },
@@ -106513,10 +107095,10 @@ function unifiedHeadroom2(driver) {
 }
 function parseUnifiedSpotBalances2(body) {
   const bad = (what) => new HyperliquidReadError2(`Unexpected spotClearinghouseState shape (${what})`);
-  if (!isRecord5(body) || !Array.isArray(body.balances))
+  if (!isRecord6(body) || !Array.isArray(body.balances))
     throw bad("balances");
   return body.balances.map((entry2) => {
-    if (!isRecord5(entry2) || typeof entry2.coin !== "string" || entry2.coin === "")
+    if (!isRecord6(entry2) || typeof entry2.coin !== "string" || entry2.coin === "")
       throw bad("entry");
     if (!isDecString2(entry2.total) || !isDecString2(entry2.hold))
       throw bad("entry amount");
@@ -106546,7 +107128,7 @@ async function readHyperliquidDexCollaterals2(fetcher, network2, opts = {}) {
   const names = dexs.flatMap((dex, index) => {
     if (dex === null && index === 0)
       return [];
-    if (!isRecord5(dex) || typeof dex.name !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(dex.name))
+    if (!isRecord6(dex) || typeof dex.name !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(dex.name))
       throw bad("perpDexs entry");
     return [dex.name];
   });
@@ -106555,9 +107137,9 @@ async function readHyperliquidDexCollaterals2(fetcher, network2, opts = {}) {
   return ["", ...names].map((name2, index) => {
     const entry2 = metas[index];
     const meta = Array.isArray(entry2) ? entry2[0] : entry2;
-    if (!isRecord5(meta) || !Number.isSafeInteger(meta.collateralToken) || meta.collateralToken < 0 || !Array.isArray(meta.universe))
+    if (!isRecord6(meta) || !Number.isSafeInteger(meta.collateralToken) || meta.collateralToken < 0 || !Array.isArray(meta.universe))
       throw bad("missing collateral metadata");
-    if (name2 !== "" && !meta.universe.every((asset) => isRecord5(asset) && typeof asset.name === "string" && asset.name.startsWith(`${name2}:`)))
+    if (name2 !== "" && !meta.universe.every((asset) => isRecord6(asset) && typeof asset.name === "string" && asset.name.startsWith(`${name2}:`)))
       throw bad("ordering mismatch");
     return { name: name2, index, collateralToken: meta.collateralToken };
   });
@@ -106570,16 +107152,16 @@ async function readHyperliquidDexMarkets2(fetcher, network2, dex, opts = {}) {
   if (!Array.isArray(body) || body.length !== 2)
     throw new HyperliquidReadError2("Unexpected metaAndAssetCtxs shape");
   const [meta, ctxs] = body;
-  if (!isRecord5(meta) || !Array.isArray(meta.universe) || !Array.isArray(ctxs) || meta.universe.length !== ctxs.length)
+  if (!isRecord6(meta) || !Array.isArray(meta.universe) || !Array.isArray(ctxs) || meta.universe.length !== ctxs.length)
     throw new HyperliquidReadError2("Unexpected metaAndAssetCtxs shape");
   return { universe: meta.universe, ctxs };
 }
 function parseClearinghouse2(body) {
   const bad = (what) => new HyperliquidReadError2(`Unexpected clearinghouseState shape (${what})`);
-  if (!isRecord5(body))
+  if (!isRecord6(body))
     throw bad("not an object");
   const summary = (value, name2) => {
-    if (!isRecord5(value) || !isDecString2(value.accountValue) || !isDecString2(value.totalMarginUsed))
+    if (!isRecord6(value) || !isDecString2(value.accountValue) || !isDecString2(value.totalMarginUsed))
       throw bad(name2);
     return { accountValue: value.accountValue, totalMarginUsed: value.totalMarginUsed };
   };
@@ -106592,19 +107174,19 @@ function parseClearinghouse2(body) {
   if (!Array.isArray(body.assetPositions))
     throw bad("assetPositions");
   const positions = body.assetPositions.map((entry2) => {
-    const p = isRecord5(entry2) ? entry2.position : undefined;
-    if (!isRecord5(p) || typeof p.coin !== "string" || p.coin === "")
+    const p = isRecord6(entry2) ? entry2.position : undefined;
+    if (!isRecord6(p) || typeof p.coin !== "string" || p.coin === "")
       throw bad("position");
     for (const field of ["szi", "entryPx", "positionValue", "unrealizedPnl", "returnOnEquity", "marginUsed"])
       if (!isDecString2(p[field]))
         throw bad(`position ${field}`);
     const leverage = p.leverage;
-    if (!isRecord5(leverage) || typeof leverage.type !== "string" || typeof leverage.value !== "number")
+    if (!isRecord6(leverage) || typeof leverage.type !== "string" || typeof leverage.value !== "number")
       throw bad("position leverage");
     if (p.liquidationPx !== null && p.liquidationPx !== undefined && !isDecString2(p.liquidationPx))
       throw bad("position liquidationPx");
     const funding = p.cumFunding;
-    if (!isRecord5(funding) || !isDecString2(funding.sinceOpen))
+    if (!isRecord6(funding) || !isDecString2(funding.sinceOpen))
       throw bad("position cumFunding");
     return {
       coin: p.coin,
@@ -106870,7 +107452,7 @@ function summarizePerpsRecent2(fills, funding, window) {
   let fillCount = 0;
   let fundingCount = 0;
   for (const row2 of fills) {
-    if (!isRecord5(row2))
+    if (!isRecord6(row2))
       throw new HyperliquidReadError2("Unexpected fill row");
     if (!isMainPerpCoin2(row2.coin))
       continue;
@@ -106883,8 +107465,8 @@ function summarizePerpsRecent2(fills, funding, window) {
     fillCount++;
   }
   for (const row2 of funding) {
-    const delta = isRecord5(row2) ? row2.delta : undefined;
-    if (!isRecord5(delta))
+    const delta = isRecord6(row2) ? row2.delta : undefined;
+    if (!isRecord6(delta))
       throw new HyperliquidReadError2("Unexpected funding row");
     if (delta.type !== "funding" || !isMainPerpCoin2(delta.coin))
       continue;
@@ -107216,11 +107798,11 @@ function ratioNumber2(num, den) {
   const micro = num * 1000000000000n / den;
   return Number(micro) / 1000000000000;
 }
-function isRecord5(value) {
+function isRecord6(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isParsedClearinghouse2(value) {
-  return isRecord5(value) && Array.isArray(value.positions) && !("assetPositions" in value);
+  return isRecord6(value) && Array.isArray(value.positions) && !("assetPositions" in value);
 }
 
 // src/commands/perps-risk.ts
@@ -120246,6 +120828,266 @@ async function discard(deps, path) {
   } catch {}
 }
 
+// src/commands/updates.ts
+init_args();
+init_human_output();
+init_presentation();
+init_render();
+
+// src/updates.ts
+var DEFAULT_UPDATES_URL2 = "https://candle.tv/updates.json";
+var UPDATES_SITE_URL2 = "https://candle.tv/updates/";
+var UPDATES_URL_ENV2 = "CANDLE_UPDATES_URL";
+var VALID_SURFACE_FILTERS = [
+  "all",
+  "traders",
+  "developers",
+  "agents",
+  "web",
+  "cli",
+  "mcp",
+  "tui"
+];
+var VALID_TIERS2 = new Set(["headline", "notable"]);
+var VALID_AUDIENCES2 = new Set(["traders", "developers", "agents"]);
+var VALID_STATUSES2 = new Set(["published", "withdrawn"]);
+var VALID_SURFACE_SET = new Set(VALID_SURFACE_FILTERS);
+function isRecord7(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function nonEmpty2(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+function resolveUpdatesUrl2(env) {
+  const configured = env[UPDATES_URL_ENV2]?.trim();
+  if (!configured)
+    return { ok: true, url: DEFAULT_UPDATES_URL2 };
+  try {
+    const parsed = new URL(configured);
+    const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
+      return { ok: false, error: `${UPDATES_URL_ENV2} must use https:// (got ${configured})` };
+    }
+    return { ok: true, url: parsed.href };
+  } catch {
+    return { ok: false, error: `${UPDATES_URL_ENV2} is not a valid URL: ${configured}` };
+  }
+}
+function resolveUpdatePermalink(slug) {
+  return `https://candle.tv/updates/${encodeURIComponent(slug)}/`;
+}
+function parseUpdatesFeed2(raw2) {
+  if (!isRecord7(raw2) || !Array.isArray(raw2.entries))
+    return null;
+  const version = typeof raw2.version === "number" ? raw2.version : 1;
+  const generatedAt = nonEmpty2(raw2.generatedAt) && !Number.isNaN(Date.parse(String(raw2.generatedAt))) ? String(raw2.generatedAt) : new Date(0).toISOString();
+  const entries3 = [];
+  const seen = new Set;
+  for (const item of raw2.entries) {
+    if (!isRecord7(item))
+      continue;
+    const id = nonEmpty2(item.id);
+    const slug = nonEmpty2(item.slug);
+    const title2 = nonEmpty2(item.title);
+    const publishedAt = nonEmpty2(item.publishedAt);
+    const summary = nonEmpty2(item.summary);
+    const promise2 = nonEmpty2(item.promise) ?? summary;
+    const ctaPath = nonEmpty2(item.ctaPath) ?? UPDATES_SITE_URL2;
+    const tier = typeof item.tier === "string" && VALID_TIERS2.has(item.tier) ? item.tier : null;
+    const audience = typeof item.audience === "string" && VALID_AUDIENCES2.has(item.audience) ? item.audience : null;
+    const status = typeof item.status === "string" && VALID_STATUSES2.has(item.status) ? item.status : null;
+    if (!id || !slug || !title2 || !publishedAt || Number.isNaN(Date.parse(publishedAt)) || !summary || !promise2) {
+      continue;
+    }
+    if (!tier || !audience || !status || status !== "published" || seen.has(id))
+      continue;
+    seen.add(id);
+    const rawMedia = isRecord7(item.media) ? item.media : {};
+    const ctaLabel = nonEmpty2(item.ctaLabel);
+    const rawModal = isRecord7(item.modal) ? item.modal : undefined;
+    const modal = rawModal && typeof rawModal.approved === "boolean" && nonEmpty2(rawModal.headline) ? {
+      approved: rawModal.approved,
+      headline: String(rawModal.headline),
+      steps: Array.isArray(rawModal.steps) ? rawModal.steps.map(nonEmpty2).filter((s) => Boolean(s)) : [],
+      ...nonEmpty2(rawModal.ctaLabel) ? { ctaLabel: nonEmpty2(rawModal.ctaLabel) } : {},
+      ...nonEmpty2(rawModal.ctaHref) ? { ctaHref: nonEmpty2(rawModal.ctaHref) } : {},
+      ...nonEmpty2(rawModal.ctaPath) ? { ctaPath: nonEmpty2(rawModal.ctaPath) } : {},
+      mediaUrl: nonEmpty2(rawModal.mediaUrl) ?? "",
+      ...nonEmpty2(rawModal.expiresAt) ? { expiresAt: nonEmpty2(rawModal.expiresAt) } : {}
+    } : undefined;
+    entries3.push({
+      id,
+      slug,
+      title: title2,
+      tier,
+      audience,
+      publishedAt,
+      promise: promise2,
+      summary,
+      ctaPath,
+      ...ctaLabel ? { ctaLabel } : {},
+      media: {
+        ...nonEmpty2(rawMedia.still) ? { still: nonEmpty2(rawMedia.still) } : {},
+        ...nonEmpty2(rawMedia.gif) ? { gif: nonEmpty2(rawMedia.gif) } : {},
+        ...nonEmpty2(rawMedia.video) ? { video: nonEmpty2(rawMedia.video) } : {},
+        ...nonEmpty2(rawMedia.og) ? { og: nonEmpty2(rawMedia.og) } : {},
+        ...nonEmpty2(rawMedia.alt) ? { alt: nonEmpty2(rawMedia.alt) } : {}
+      },
+      status,
+      ...modal ? { modal } : {}
+    });
+  }
+  entries3.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+  return { version, generatedAt, entries: entries3 };
+}
+function isValidSurfaceFilter(value) {
+  return VALID_SURFACE_SET.has(value);
+}
+function audienceForSurface2(surface) {
+  if (surface === "all")
+    return null;
+  if (surface === "web" || surface === "traders")
+    return "traders";
+  if (surface === "cli" || surface === "mcp" || surface === "tui" || surface === "developers")
+    return "developers";
+  return "agents";
+}
+function filterUpdates(entries3, opts) {
+  const audience = opts.surface ? audienceForSurface2(opts.surface) : null;
+  const filtered = audience ? entries3.filter((entry2) => entry2.audience === audience) : entries3.slice();
+  if (opts.limit !== undefined) {
+    return filtered.slice(0, Math.max(0, opts.limit));
+  }
+  return filtered;
+}
+
+// src/commands/updates.ts
+init_key_output();
+var USAGE22 = "Usage: candle updates [--limit <n>] [--surface all|traders|developers|agents|web|cli|mcp|tui] [--json]";
+var DEFAULT_LIMIT = 10;
+var MAX_LIMIT = 50;
+function formatShortDate(iso) {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts))
+    return iso.slice(0, 10);
+  return new Date(ts).toISOString().slice(0, 10);
+}
+async function updates(args, ctx) {
+  const parsed = parseArgs(args, { valueFlags: ["--limit", "--surface"] });
+  if ("error" in parsed || parsed.positionals.length > 0) {
+    writeScreenUsageFailure(ctx.deps, "error" in parsed ? `${parsed.error}
+${USAGE22}` : USAGE22, ctx.json);
+    return 2;
+  }
+  let limit = DEFAULT_LIMIT;
+  const rawLimit = parsed.values["--limit"];
+  if (rawLimit !== undefined) {
+    if (!/^\d+$/.test(rawLimit)) {
+      writeScreenUsageFailure(ctx.deps, `--limit must be a positive integer between 1 and ${MAX_LIMIT}
+${USAGE22}`, ctx.json);
+      return 2;
+    }
+    limit = Number(rawLimit);
+    if (limit < 1 || limit > MAX_LIMIT) {
+      writeScreenUsageFailure(ctx.deps, `--limit must be between 1 and ${MAX_LIMIT}
+${USAGE22}`, ctx.json);
+      return 2;
+    }
+  }
+  let surface = "all";
+  const rawSurface = parsed.values["--surface"];
+  if (rawSurface !== undefined) {
+    const normalized = rawSurface.trim().toLowerCase();
+    if (!isValidSurfaceFilter(normalized)) {
+      writeScreenUsageFailure(ctx.deps, `--surface must be one of ${VALID_SURFACE_FILTERS.join(", ")} (got ${rawSurface})
+${USAGE22}`, ctx.json);
+      return 2;
+    }
+    surface = normalized;
+  }
+  const resolved = resolveUpdatesUrl2(ctx.deps.env);
+  if (!resolved.ok) {
+    writeScreenLocalFailure(ctx.deps, { code: "INVALID_UPDATES_URL", message: resolved.error }, ctx.json);
+    return 1;
+  }
+  let rawJson;
+  try {
+    const res = await ctx.deps.fetch(resolved.url, {
+      method: "GET",
+      headers: { Accept: "application/json" }
+    });
+    if (!res.ok) {
+      writeScreenLocalFailure(ctx.deps, {
+        code: "UPDATES_FETCH_FAILED",
+        message: `Could not read product updates from ${resolved.url} (HTTP ${res.status}). Visit ${UPDATES_SITE_URL2}.`
+      }, ctx.json);
+      return 1;
+    }
+    rawJson = await res.json();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    writeScreenLocalFailure(ctx.deps, {
+      code: "UPDATES_UNREACHABLE",
+      message: `Could not reach ${resolved.url} (${detail}). Visit ${UPDATES_SITE_URL2} when online.`
+    }, ctx.json);
+    return 1;
+  }
+  const feed = parseUpdatesFeed2(rawJson);
+  if (!feed) {
+    writeScreenLocalFailure(ctx.deps, {
+      code: "UPDATES_MALFORMED",
+      message: `Product updates feed at ${resolved.url} returned an unexpected format.`
+    }, ctx.json);
+    return 1;
+  }
+  const items = filterUpdates(feed.entries, { surface, limit });
+  if (ctx.json) {
+    ctx.deps.stdout.write(`${JSON.stringify({
+      version: feed.version,
+      generatedAt: feed.generatedAt,
+      source: resolved.url,
+      surface,
+      limit,
+      totalPublished: feed.entries.length,
+      entries: items.map((entry2) => ({
+        ...entry2,
+        url: resolveUpdatePermalink(entry2.slug)
+      }))
+    })}
+`);
+    return 0;
+  }
+  writeFields(ctx.deps, "stdout", [
+    ["Source", resolved.url],
+    ["Surface", surface],
+    ["Showing", `${items.length} of ${feed.entries.length}`]
+  ], "Product Updates");
+  if (items.length === 0) {
+    notice(ctx.deps, "stdout", "note", `No published updates matched surface "${surface}". Full log: ${UPDATES_SITE_URL2}`);
+    return 0;
+  }
+  const rows = items.map((entry2) => [
+    formatShortDate(entry2.publishedAt),
+    entry2.tier === "headline" ? "headline" : entry2.audience,
+    entry2.title,
+    resolveUpdatePermalink(entry2.slug)
+  ]);
+  const style = terminalStyle(ctx.deps, "stdout");
+  ctx.deps.stdout.write(`${renderTable(["Date", "Tag", "Update", "Link"].map(terminalText), rows.map((row2) => row2.map(terminalText)), {
+    style,
+    width: style.width,
+    indent: 2,
+    rule: false
+  })}
+`);
+  for (const entry2 of items) {
+    ctx.deps.stdout.write(`  - ${terminalText(entry2.title)}: ${terminalText(entry2.promise)}
+`);
+  }
+  notice(ctx.deps, "stdout", "note", `Full changelog: ${UPDATES_SITE_URL2}`);
+  return 0;
+}
+
 // src/commands/vault-backup.ts
 init_args();
 init_human_output();
@@ -127453,7 +128295,7 @@ init_human_output();
 init_release();
 import { dirname as dirname13, join as join15 } from "node:path";
 init_key_output();
-var USAGE22 = "Usage: candle verify <file> --bundle <path> [--identity <uri>] [--issuer <url>]";
+var USAGE23 = "Usage: candle verify <file> --bundle <path> [--identity <uri>] [--issuer <url>]";
 async function resolveIdentity(deps, bundlePath, flag) {
   if (flag)
     return { kind: "ok", uri: flag, provenance: "identity from --identity" };
@@ -127485,19 +128327,19 @@ async function verify(args, ctx) {
   });
   if ("error" in parsed) {
     writeScreenUsageFailure(deps, `${parsed.error}
-${USAGE22}`, json);
+${USAGE23}`, json);
     return 2;
   }
   const file = parsed.positionals[0];
   if (parsed.positionals.length !== 1 || file === undefined) {
     writeScreenUsageFailure(deps, `verify takes exactly one file.
-${USAGE22}`, json);
+${USAGE23}`, json);
     return 2;
   }
   const bundlePath = parsed.values["--bundle"];
   if (!bundlePath) {
     writeScreenUsageFailure(deps, `--bundle is required.
-${USAGE22}`, json);
+${USAGE23}`, json);
     return 2;
   }
   const resolved = await resolveIdentity(deps, bundlePath, parsed.values["--identity"]);
@@ -127511,7 +128353,7 @@ ${USAGE22}`, json);
   }
   if (resolved.kind === "absent") {
     writeScreenUsageFailure(deps, `--identity is required: there is no latest.json beside ${bundlePath} to take the release version from.
-${USAGE22}`, json);
+${USAGE23}`, json);
     return 2;
   }
   const identity4 = resolved.uri;
@@ -127865,7 +128707,7 @@ init_presentation();
 init_profiles();
 init_render();
 init_key_output();
-var USAGE23 = "Usage: candle wallets authorize [--no-browser] [--no-wait] [--timeout <seconds>] [--json]";
+var USAGE24 = "Usage: candle wallets authorize [--no-browser] [--no-wait] [--timeout <seconds>] [--json]";
 var AUTHORIZE_WAIT_DEFAULT_SECONDS = 600;
 var AUTHORIZE_POLL_MS = 3000;
 function authorizeUrl(apiUrl, portalOrigin) {
@@ -127888,12 +128730,12 @@ async function walletsAuthorize(args, ctx) {
   const parsed = parseArgs(args, { booleanFlags: ["--no-browser", "--no-wait"], valueFlags: ["--timeout"] });
   if ("error" in parsed) {
     writeScreenUsageFailure(deps, `${parsed.error}
-${USAGE23}`, json);
+${USAGE24}`, json);
     return 2;
   }
   if (parsed.positionals.length > 0) {
     writeScreenUsageFailure(deps, `Unexpected argument: ${parsed.positionals[0]}
-${USAGE23}`, json);
+${USAGE24}`, json);
     return 2;
   }
   let timeoutSeconds = AUTHORIZE_WAIT_DEFAULT_SECONDS;
@@ -127902,7 +128744,7 @@ ${USAGE23}`, json);
     const n = Number(rawTimeout);
     if (!Number.isInteger(n) || n <= 0) {
       writeScreenUsageFailure(deps, `--timeout must be a whole number of seconds above 0, got ${rawTimeout}
-${USAGE23}`, json);
+${USAGE24}`, json);
       return 2;
     }
     timeoutSeconds = n;
@@ -128009,7 +128851,7 @@ init_solana_lite();
 init_trading();
 init_swap();
 import { randomUUID as randomUUID19 } from "node:crypto";
-var USAGE24 = "Usage: candle wallet close-empty [--wallet embedded|<tee address|label>] [--keep <mint>]... [--client-trade-id <id>] [--preview] [--yes] [--json]";
+var USAGE25 = "Usage: candle wallet close-empty [--wallet embedded|<tee address|label>] [--keep <mint>]... [--client-trade-id <id>] [--preview] [--yes] [--json]";
 var BASE58_ADDRESS2 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 var LISTED_ROWS = 50;
 var TOKEN_IX_CLOSE_ACCOUNT3 = 9;
@@ -128284,7 +129126,7 @@ async function closeTee(ctx, key, wallet3, name2, run2) {
 async function walletsCloseEmpty(args, ctx) {
   const lifted = splitKeep(args);
   if ("error" in lifted) {
-    writeUsageFailure(ctx.deps, `${lifted.error}. ${USAGE24}`, ctx.json);
+    writeUsageFailure(ctx.deps, `${lifted.error}. ${USAGE25}`, ctx.json);
     return 2;
   }
   const parsed = parseArgs(lifted.rest, {
@@ -128298,7 +129140,7 @@ async function walletsCloseEmpty(args, ctx) {
   const named = parsed.values["--client-trade-id"];
   const id = named ?? `close-${randomUUID19()}`;
   if (parsed.positionals.length !== 0 || !validClientId(id) || !lifted.keep.every((m) => BASE58_ADDRESS2.test(m))) {
-    writeUsageFailure(ctx.deps, USAGE24, ctx.json);
+    writeUsageFailure(ctx.deps, USAGE25, ctx.json);
     return 2;
   }
   const run2 = {
@@ -128952,6 +129794,7 @@ var COMMANDS = {
   setup: { bare: setup },
   verify: { bare: verify },
   update: { bare: update },
+  updates: { bare: updates },
   completion: {
     subcommands: { zsh: completionZsh, bash: completionBash, fish: completionFish },
     bare: completion
@@ -128991,6 +129834,7 @@ var NEVER_GUARDED = new Set([
   "scan",
   "spend",
   "update",
+  "updates",
   "help",
   "completion",
   "external",

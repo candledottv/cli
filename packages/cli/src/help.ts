@@ -91,6 +91,10 @@ export const ENVIRONMENT: EnvVar[] = [
     description: "hacc base URL for the strategy lab and signal records (default https://api.hacc.fun); HTTPS only",
   },
   {
+    name: "CANDLE_UPDATES_URL",
+    description: "Product updates JSON feed URL (default https://candle.tv/updates.json); HTTPS only",
+  },
+  {
     name: "CANDLE_X402_NETWORK",
     description: "The network per-use x402 payments are made on: mainnet (default) or devnet, for tests",
   },
@@ -1519,9 +1523,9 @@ export const HELP: Record<string, Topic> = {
       },
       // Indented like `keys wallets set`: a second word under `keys signer`, not a subcommand of `keys`.
       {
-        invocation: "  move <prefix|label> [--to-key <prefix|label>]",
+        invocation: "  move <prefix|label> [--to-key <prefix|label>] [--dry-run] [--strict]",
         description:
-          "On the machine holding a wallet's current signer: move every wallet on the key onto its active signer (legacy per-wallet ones too). --to-key moves a revoked key's wallets to a live key (device token). Resumable",
+          "On the machine holding a wallet's current signer: move every wallet on the key onto its active signer (legacy per-wallet ones, and wallets lent to another key and returned, too). --to-key moves a revoked key's wallets to a live key (device token). --dry-run lists each wallet as would move, already on the signer, or not on this machine (with its owner), and signs, relays and deletes nothing. --strict exits 1 when any wallet is not on this machine. Resumable",
       },
       {
         invocation: "wallets <prefix>",
@@ -1891,7 +1895,7 @@ export const HELP: Record<string, Topic> = {
       {
         invocation: "rebind <wallet...> --to-key <prefix|label> [--label-prefix <p>]",
         description:
-          "Move TEE wallets to another key on this account, which is how a key gets TEE wallets. Name them, or --label-prefix for every wallet whose label starts with it (owner only; funds do not move)",
+          "Move TEE wallets to another key on this account, which is how a key gets TEE wallets. Name them, or --label-prefix for every wallet whose label starts with it (owner only; funds do not move). Onto a key with a signer the owner moves with the binding; moving a wallet back to a key without one moves only the binding. See https://docs.candle.tv/developers/cli-custody#lending-wallets-between-keys",
       },
       { invocation: "rebinds [wallet]", description: "List TEE wallet rebinds for this account (owner only)" },
       {
@@ -1912,7 +1916,7 @@ export const HELP: Record<string, Topic> = {
       {
         invocation: "  signer status --key <prefix|label>",
         description:
-          "Read the server signer state once without generating a pair or requesting approval. --json prints one value; on the requesting machine it includes the cached code and URL while that request is live",
+          "Read the server signer state once without generating a pair or requesting approval. With the device token (the owner's profile) it reads any key on the account, not only this machine's. --json prints one value; on the requesting machine it includes the cached code and URL while that request is live",
       },
       // Indented like `keys signer`'s move row: a second word under `tee signer`, not a second subcommand of `tee`.
       {
@@ -2088,6 +2092,24 @@ export const HELP: Record<string, Topic> = {
     ],
     examples: ["candle update", "candle update --check", "candle update --to cli-v0.11.0"],
     env: ["CANDLE_NO_UPDATE_NOTIFIER"],
+  },
+  updates: {
+    group: "Maintain",
+    intro: "Read recent verified Candle product updates",
+    summary: "Show recent Candle product updates from candle.tv/updates.json",
+    description:
+      "Fetches published product updates from https://candle.tv/updates.json with no credentials required. Filter by surface or audience with --surface and cap results with --limit, or pass --json for structured output.",
+    usage: ["candle updates [--limit <n>] [--surface <name>] [--json]"],
+    rows: [],
+    flags: [
+      { invocation: "--limit <n>", description: "Maximum number of updates to show (1 to 50; default 10)" },
+      {
+        invocation: "--surface <name>",
+        description: "Filter by surface or audience: all, traders, developers, agents, web, cli, mcp, or tui",
+      },
+    ],
+    examples: ["candle updates", "candle updates --surface cli --limit 5", "candle updates --json"],
+    env: ["CANDLE_UPDATES_URL"],
   },
   verify: {
     group: "Maintain",
