@@ -36,6 +36,7 @@ import { authLogin, authLogout, authStatus } from "./commands/auth"
 import { completion, completionBash, completionFish, completionZsh } from "./commands/completion"
 import { coreServe } from "./commands/core"
 import { coreMcp } from "./commands/core-mcp"
+import { dataList, dataPull } from "./commands/data"
 import { doctor } from "./commands/doctor"
 import { externalList, externalNew, externalSweep } from "./commands/external"
 import { feesClaim, feesList } from "./commands/fees"
@@ -99,7 +100,7 @@ import { perpsAccount, perpsRisk, perpsThresholds, perpsWatch } from "./commands
 import { perpsSpot } from "./commands/perps-spot"
 import { perpsTransfer } from "./commands/perps-transfer"
 import { perpsWithdraw } from "./commands/perps-withdraw"
-import { pitAttributes, pitWallet } from "./commands/pit"
+import { pitAttributes, pitFirstBuyers, pitWallet } from "./commands/pit"
 import { maybeAutoRenew, planAutoRenew, planBuy, planRenew, planStatus } from "./commands/plan"
 import { plans } from "./commands/plans"
 import { plugins, runPlugin } from "./commands/plugins"
@@ -229,6 +230,8 @@ import {
   resolveProfileName,
   resolveProfileNameForLogin,
 } from "./profiles"
+import { runOverPromptChannel } from "./prompt-channel/channel"
+import { checkPromptFd, fdTransport, takePromptFd } from "./prompt-channel/fd-transport"
 import { platformKey } from "./release"
 import { writeLocalFailure, writeUsageFailure } from "./render"
 import { defaultSecretsPath, promptHiddenSecret, promptVisibleLine, SECRET_REFS } from "./secret-store"
@@ -436,7 +439,9 @@ const COMMANDS: Record<string, CommandRoute> = {
   // hacc wallet groups, and the caller's own user groups. Read-only.
   groups: { subcommands: { list: groupsList, get: groupsGet, mine: groupsMine } },
   // hacc's point-in-time wallet data. Read-only.
-  pit: { subcommands: { attributes: pitAttributes, wallet: pitWallet } },
+  pit: { subcommands: { attributes: pitAttributes, wallet: pitWallet, "first-buyers": pitFirstBuyers } },
+  // hacc's settled history as Parquet day files: the manifest, and a pull that resumes by sha256.
+  data: { subcommands: { list: dataList, pull: dataPull } },
   // Wave 2 PR 4: single-call and batch execution & safety preflight on hacc. Read-only.
   preflight: { bare: preflight },
   // Waves 2 & 3: direct hacc market, Hood alpha and wallet intelligence reads. Read-only.
@@ -789,6 +794,7 @@ export const HACC_COMMANDS: ReadonlySet<string> = new Set([
   "slices",
   "lab",
   "pit",
+  "data",
 ])
 
 /**
@@ -1527,6 +1533,15 @@ function realRunHook(
 }
 
 async function main(): Promise<void> {
+  // The prompt channel (`prompt-channel/contract.ts`) opens here and nowhere else, from an
+  // inherited descriptor the parent names. Without `--prompt-fd` nothing below changes.
+  const taken = takePromptFd(process.argv.slice(2))
+  const refusal = "error" in taken ? taken.error : taken.fd === undefined ? undefined : checkPromptFd(taken.fd)
+  if ("error" in taken || refusal !== undefined) {
+    process.stderr.write(`${terminalText(refusal ?? "")}\n`)
+    process.exitCode = 2
+    return
+  }
   const deps = await buildRealDeps()
   // Set, not exited (BE-299). `process.exit` ends the process before a pending pipe write has
   // drained: to a pipe, `process.stdout.write` hands the kernel one buffer (64 KiB) and finishes
@@ -1534,7 +1549,12 @@ async function main(): Promise<void> {
   // buffer while still reporting the command's code. Returning lets the runtime exit once both
   // streams are drained, which is the documented contract for `exitCode`. The compiled-binary
   // test drives `candle` through a real pipe with a slow reader and is the check that this stays.
-  process.exitCode = await run(process.argv.slice(2), deps)
+  process.exitCode =
+    taken.fd === undefined
+      ? await run(taken.argv, deps)
+      : await runOverPromptChannel(taken.argv, deps, fdTransport(taken.fd), run, (error) =>
+          terminalText(error instanceof Error ? error.message : String(error)),
+        )
 }
 
 // Only run the bin entry when this module is executed directly, not when a test imports `run`.
