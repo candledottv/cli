@@ -208,7 +208,7 @@ var init_api_key_file = __esm(() => {
 });
 
 // src/version.ts
-var CLI_VERSION = "0.13.85";
+var CLI_VERSION = "0.13.86";
 
 // src/client.ts
 function withCliClientSurface(doFetch) {
@@ -11040,7 +11040,7 @@ var init_chain_registry = __esm(() => {
 });
 
 // ../mcp/src/version.ts
-var SERVER_VERSION = "0.10.69";
+var SERVER_VERSION = "0.10.70";
 
 // ../mcp/src/client.ts
 function isLoopbackHost2(hostname) {
@@ -128168,6 +128168,7 @@ function messageOf2(error) {
 }
 
 // src/commands/update.ts
+init_enclave();
 init_fido2();
 init_key_output();
 var SIGNATURE_VERIFIED = "signature verified (Sigstore, keyless; signer pinned to the release workflow)";
@@ -128497,7 +128498,37 @@ async function stage(deps, steps, opts) {
     };
   }
   steps.done(`${label}${SIGNATURE_VERIFIED}`);
+  if (deps.platform === "darwin") {
+    steps.start(`verifying ${label}macOS code signature`);
+    const refusal6 = await codeSignatureRefusal(deps, tmpPath);
+    if (refusal6 !== null) {
+      steps.fail(`verifying ${label}macOS code signature`);
+      return {
+        ok: false,
+        failure: {
+          code: "UPDATE_VERIFY_FAILED",
+          message: `${name2} ${opts.version} ${refusal6}; nothing installed.`,
+          suggestion: "The installed candle is unchanged. Run candle update again once a newer release is out."
+        }
+      };
+    }
+    steps.done(`${label}macOS code signature verified`);
+  }
   return { ok: true, tmpPath };
+}
+async function codeSignatureRefusal(deps, path) {
+  const run2 = await deps.spawnHelper(CODESIGN_PATH, "", {
+    timeoutMs: CODESIGN_TIMEOUT_MS,
+    args: ["--verify", "--strict", path]
+  });
+  if (run2.spawnError !== undefined) {
+    return `could not have its macOS code signature checked (${CODESIGN_PATH}: ${run2.spawnError})`;
+  }
+  if (run2.exitCode === 0)
+    return null;
+  const reason = run2.stderr.trim().split(`
+`)[0]?.replace(`${path}: `, "").slice(0, 200);
+  return `has an invalid macOS code signature, so macOS would stop it at launch (codesign exit ${run2.exitCode ?? run2.signal ?? "unknown"}${reason ? `: ${reason}` : ""})`;
 }
 function notWritable(dir, error) {
   return {
