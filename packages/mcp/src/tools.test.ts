@@ -147,6 +147,7 @@ test("all registered tools are listed", () => {
     "candle_updates",
     "candle_upload_profile_image",
     "candle_vamp_candidates",
+    "candle_wallet_monitor",
   ])
 })
 
@@ -1446,6 +1447,16 @@ describe("buildRequest: profile P&L window (BE-2655)", () => {
     )
     expect(buildRequest("candle_get_profile_pnl", { keyPrefix: "cndl_a", sinceMs: 1700000000000 }, cfg).url).toBe(
       "https://api.test/api/v1/agent/keys/cndl_a/pnl?sinceMs=1700000000000",
+    )
+  })
+
+  test("legs and closedSinceMs map to include=legs and closedSinceMs, and are absent otherwise", () => {
+    expect(
+      buildRequest("candle_get_profile_pnl", { keyPrefix: "cndl_a", legs: true, closedSinceMs: 1700000000000 }, cfg)
+        .url,
+    ).toBe("https://api.test/api/v1/agent/keys/cndl_a/pnl?include=legs&closedSinceMs=1700000000000")
+    expect(buildRequest("candle_get_profile_pnl", { keyPrefix: "cndl_a", legs: false }, cfg).url).toBe(
+      "https://api.test/api/v1/agent/keys/cndl_a/pnl",
     )
   })
 })

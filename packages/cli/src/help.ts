@@ -20,6 +20,7 @@
  */
 
 import {
+  CANDLE_DATA_DEFAULT_URL,
   HACC_BATCH_MAX,
   HACC_CHAINS,
   HACC_DATASETS,
@@ -47,9 +48,9 @@ import {
   HACC_SLICE_COVERAGE_MAX_DAYS,
   HACC_SLICE_WALLET_CAP,
   HACC_STREAM_MAX_RECONNECTS,
-} from "./hacc"
+} from "../../sdk/src/hacc"
+import { LAB_REPLAY_INTERVAL_MS, LAB_REPLAY_TIMEOUT_MS } from "../../sdk/src/lab"
 import { HACC_REPLAY_ASSET_IDS_MAX, haccFlagRanges } from "./hacc-flags"
-import { LAB_REPLAY_INTERVAL_MS, LAB_REPLAY_TIMEOUT_MS } from "./lab"
 import { LAUNCH_DEFINITION } from "./launch-definition"
 import { LAUNCH_USAGE, launchFlagRows } from "./launch-options"
 import { accent, brandHeader, type TerminalStyle, wrapText } from "./presentation"
@@ -118,9 +119,12 @@ export const ENVIRONMENT: EnvVar[] = [
   { name: "CANDLE_PROFILE", description: "The profile to act as, when --profile is not given" },
   { name: "CANDLE_API_URL", description: "API base URL, when --api-url is not given" },
   {
+    name: "CANDLE_DATA_URL",
+    description: `Candle Data base URL override (default ${CANDLE_DATA_DEFAULT_URL}; beats CANDLE_HACC_URL and HACC_API_URL); HTTPS only`,
+  },
+  {
     name: "CANDLE_HACC_URL",
-    description:
-      "Candle Data base URL for the strategy lab and signal records (default https://api.hacc.fun); HTTPS only",
+    description: `Candle Data base URL for the strategy lab and signal records (default ${CANDLE_DATA_DEFAULT_URL}); HTTPS only`,
   },
   {
     name: "CANDLE_UPDATES_URL",
@@ -1043,10 +1047,10 @@ export const HELP: Record<string, Topic> = {
     summary:
       "P&L per chain and combined: realized, fees, unrealized and open positions (--profile for one key's share)",
     description:
-      "Without --profile, the account's books: every profile, the web app and the CLI, one ledger, the same figures the console shows, to the cent for the same moment. Needs a key with the Read scope (account:read). With --profile <name>, that profile's key reads its share of the same P&L: realized on the sales it made and on positions its buy opened that closed through a sale made by hand in the web app or an exit outside Candle (the fee and trade count stay under Manual), and the open positions that belong to it (the wallet's bound key, else the key whose buy opened them), with a row per wallet that sums to the total. Positions live in wallets: each wallet is its own average-cost pool, the account is the sum of its wallets, and a recorded move between two of the account's wallets carries its cost and realizes nothing. Both show a Solana block, a Hood block, then the combined figure, the closed positions as money made, minus money lost, plus partial sells, and a CHAIN column (and WALLET, where the API names it) on positions. The account's books add a By agent table (each key, then Manual for web-app trades, then the account total). Unpriced positions are shown as unpriced and never valued at zero; a position worth under one cent is marked dust and still counted. A bridge between Solana and Hood is not a trade: it opens and closes nothing, and bridge and Relay costs are not netted from P&L. Where Candle serves LP, DAMM v2 positions are included: realized (withdrawals against the cost basis at the add, plus claimed fees), unrealized (open positions at their share of the pool plus unclaimed fees, against that basis), and vs holding (what the deposited tokens would be worth held); Total is the console's token figure, and Total with LP covers tokens and LP. Only --profile <name> adds a Hyperliquid section under its own heading, over every EVM TEE wallet bound to the profile, per binding period: realized gross, funding (received positive, paid negative), fees including builder fees, realized net, unrealized and the net. Facts and unrealized stop at the same cutoff per wallet; a cutoff read now is marked (live, not yet settled). The net is also counted in Total, whose line says it includes Hyperliquid; when the section cannot be read, Total is the token figure and the CLI says it excludes perps and why. Deposits and withdrawals are not P&L. Account-wide candle pnl and its By agent table cover ledger trades only; a key with only perps activity has no row there. For live perps positions and risk, use candle perps positions or candle portfolio.",
-    usage: ["candle pnl [--profile <name>] [--dust] [--json]"],
+      "Without --profile, the account's books: every profile, the web app and the CLI, one ledger, the same figures the console shows, to the cent for the same moment. Needs a key with the Read scope (account:read). With --profile <name>, that profile's key reads its share of the same P&L: realized on the sales it made and on positions its buy opened that closed through a sale made by hand in the web app or an exit outside Candle (the fee and trade count stay under Manual), and the open positions that belong to it (the wallet's bound key, else the key whose buy opened them), with a row per wallet that sums to the total. Positions live in wallets: each wallet is its own average-cost pool, the account is the sum of its wallets, and a recorded move between two of the account's wallets carries its cost and realizes nothing. Both show a Solana block, a Hood block, then the combined figure, the closed positions as money made, minus money lost, plus partial sells, and a CHAIN column (and WALLET, where the API names it) on positions. The account's books add a By agent table (each key, then Manual for web-app trades, then the account total). Unpriced positions are shown as unpriced and never valued at zero; a position worth under one cent is marked dust and still counted. A bridge between Solana and Hood is not a trade: it opens and closes nothing, and bridge and Relay costs are not netted from P&L. Where Candle serves LP, DAMM v2 positions are included: realized (withdrawals against the cost basis at the add, plus claimed fees), unrealized (open positions at their share of the pool plus unclaimed fees, against that basis), and vs holding (what the deposited tokens would be worth held); Total is the console's token figure, and Total with LP covers tokens and LP. Only --profile <name> adds a Hyperliquid section under its own heading, over every EVM TEE wallet bound to the profile, per binding period: realized gross, funding (received positive, paid negative), fees including builder fees, realized net, unrealized and the net. Facts and unrealized stop at the same cutoff per wallet; a cutoff read now is marked (live, not yet settled). The net is also counted in Total, whose line says it includes Hyperliquid; when the section cannot be read, Total is the token figure and the CLI says it excludes perps and why. Deposits and withdrawals are not P&L. Account-wide candle pnl and its By agent table cover ledger trades only; a key with only perps activity has no row there. For live perps positions and risk, use candle perps positions or candle portfolio. --since <ms> keeps only the closed rounds that closed at or after that unix time in milliseconds; the figures and open positions are not cut. Every round carries a stable roundId; --json also carries each round's legs: one per transaction in chain order, with signature, slot, raw amounts, network and priority fees, Candle's fee, rent and the clientTradeId and clientTag of the trade behind it, null where unknown.",
+    usage: ["candle pnl [--profile <name>] [--since <ms>] [--dust] [--json]"],
     rows: [],
-    examples: ["candle pnl", "candle pnl --profile scalper --json"],
+    examples: ["candle pnl", "candle pnl --profile scalper --json", "candle pnl --since 1764547200000 --json"],
     env: ENV_API,
   },
   token: {
@@ -1717,6 +1721,61 @@ export const HELP: Record<string, Topic> = {
       "candle groups mine --json",
     ],
     env: [...ENV_API, "CANDLE_HACC_URL"],
+  },
+  monitor: {
+    group: "Account",
+    intro: "Watchlist webhooks and personal signal follows together",
+    summary: "Inspect and manage Agent watchlist webhooks and Candle Data personal follows independently",
+    description:
+      "Shows both wallet monitoring subscriptions together at read time, joined by verified Candle account, chain, and normalized wallet address (Solana base58 case preserved; Hood/EVM lowercased), with each owner's enforced limit and status. Watchlist webhooks live on Agent /api/v1/agent/tracked-wallets (Free/Pro/Max, returned max currently 200); personal signal follows live on Candle Data /v1/me/follows and /v1/me/limits (Pro/Max with a production cndl_live_ key; 25 Pro / 1,000 Max defaults plus overrides). If one service is unavailable or plan-gated, its state is marked unknown or plan_gated rather than empty while retaining results from the available owner. Writes strictly target one chosen owner and never mirror across lists.",
+    usage: ["candle monitor [list|watch|unwatch|import|from-holdings|follow|unfollow] [flags]"],
+    rows: [
+      {
+        invocation: "list [--chain solana|hood]",
+        description: "Show aggregated watchlist and personal follow status with each owner's enforced limits",
+      },
+      {
+        invocation: "watch <solana|hood> <address> [--label <name>] [--reconcile]",
+        description: "Add one wallet to the Agent watchlist (webhooks only; never mirrors to follows)",
+      },
+      {
+        invocation: "unwatch <id> [--reconcile]",
+        description: "Remove one wallet from the Agent watchlist by id",
+      },
+      {
+        invocation: "import <solana|hood> (--file <path> | --text <paste>) [--label <name>]",
+        description: "Bulk paste-import wallets into the Agent watchlist (/tracked-wallets/bulk)",
+      },
+      {
+        invocation: "from-holdings <mint> [<mint>...]",
+        description: "Add developers of held Solana mints to the Agent watchlist (/tracked-wallets/from-holdings)",
+      },
+      {
+        invocation: "follow <solana|hood> <address> [--reconcile]",
+        description:
+          "Follow one wallet on Candle Data for personal signals (Pro/Max, cndl_live_ key; never mirrors to watchlist)",
+      },
+      {
+        invocation: "unfollow <id> [--reconcile]",
+        description: "Remove one personal follow on Candle Data by numeric follow id",
+      },
+    ],
+    flags: [
+      { invocation: "--chain <solana|hood>", description: "Filter monitor list output to one chain" },
+      { invocation: "--label <name>", description: "Optional watchlist label for watch or import" },
+      { invocation: "--file <path>", description: "Read pasted wallet addresses from a file for import" },
+      { invocation: "--text <paste>", description: "Pass pasted wallet addresses inline for import" },
+      {
+        invocation: "--reconcile",
+        description: "Read the single owner first before retrying an add or remove write",
+      },
+    ],
+    examples: [
+      "candle monitor list --json",
+      "candle monitor watch solana 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin --label whale",
+      "candle monitor follow hood 0x1111111111111111111111111111111111111111",
+    ],
+    env: [...ENV_API, "CANDLE_DATA_URL", "CANDLE_HACC_URL"],
   },
   pit: {
     group: "Account",

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { MEASURE } from "./signal-records"
+import { MEASURE } from "../../sdk/src/signal-records"
 import { registerToolSubset, resolveToolAllowlist, SIGNAL_RECORD_TOOL_NAMES, TOOL_NAMES } from "./tools"
 
 /*
@@ -218,7 +218,7 @@ describe("BE-3411 signal record tools: reads", () => {
       expect(r.text).toContain(`"measure":"${MEASURE}"`)
       expect(r.requests).toHaveLength(1)
       const [req] = r.requests
-      expect(req?.url.origin).toBe("https://api.hacc.fun")
+      expect(req?.url.origin).toBe("https://data.candle.tv")
       expect(req?.url.pathname).toBe(path)
       expect(req?.init?.method).toBe("GET")
       expect(req?.init?.body).toBeUndefined()
