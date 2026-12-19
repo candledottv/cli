@@ -2,7 +2,7 @@
 
 Candle is the onchain terminal and launchpad your coding agent can drive. This is its command line.
 
-[Harness](https://docs.candle.tv/harness) · **CLI** · [Agentic](https://github.com/candledottv/agentic) · [TUI](https://github.com/candledottv/tui) · [Homebrew](https://github.com/candledottv/homebrew-tap)
+[Harness](https://docs.candle.tv/harness) · **CLI** · [Agentic](https://github.com/candledottv/agentic) · [Homebrew](https://github.com/candledottv/homebrew-tap)
 
 [![Release](https://img.shields.io/github/v/release/candledottv/cli?filter=cli-v*&label=candle&color=111113)](https://github.com/candledottv/cli/releases/latest)
 [![Docs](https://img.shields.io/badge/docs-docs.candle.tv-111113)](https://docs.candle.tv/developers/cli)
