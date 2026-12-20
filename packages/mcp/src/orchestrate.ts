@@ -33,6 +33,7 @@ import { chainLaunchOptionsRefusal, socialsRefusal } from "./launch-schema"
 import { paperIsOff, paperRetiredText } from "./paper-retired"
 import {
   blockersFor,
+  capsFor,
   type EmbeddedWallets,
   FUNDING_CHAINS,
   type FundingChain,
@@ -415,21 +416,39 @@ export async function executeQuote(
   const asset = quoteAssetId(quote.quoteAsset)
   if (args.side === "buy" && asset) {
     const feeInAsset = quoteAssetId(quote.fee?.asset) === asset && typeof quote.fee?.feeRaw === "string"
-    funding = await fundingFor({
-      cfg,
-      doFetch,
-      embedded: await readEmbedded(cfg, doFetch, apiKey),
-      asset,
-      amountRaw: resolved.amountRaw,
-      feeRaw: feeInAsset ? (quote.fee?.feeRaw as string) : null,
-      now: Date.now,
-    })
+    const [balanceFunding, limits] = await Promise.all([
+      fundingFor({
+        cfg,
+        doFetch,
+        embedded: await readEmbedded(cfg, doFetch, apiKey),
+        asset,
+        amountRaw: resolved.amountRaw,
+        feeRaw: feeInAsset ? (quote.fee?.feeRaw as string) : null,
+        now: Date.now,
+      }),
+      readLimits(cfg, doFetch, apiKey),
+    ])
+    funding = balanceFunding && {
+      ...balanceFunding,
+      caps: capsFor({ limits, asset, amountRaw: resolved.amountRaw }),
+    }
   }
   return { text: JSON.stringify({ resolved, ...(funding ? { funding } : {}), api }) }
 }
 
 function apiErrorCode(body: unknown): unknown {
   return (body as { error?: { code?: unknown } } | null)?.error?.code
+}
+
+/** The calling key's own limits body, or undefined when the read fails (never an empty set of limits). */
+async function readLimits(cfg: RequestConfig, doFetch: FetchLike, apiKey: string): Promise<unknown> {
+  try {
+    const res = await doFetch(`${base(cfg)}/api/v1/agent/keys/self/limits`, { method: "GET", headers: headers(apiKey) })
+    if (!res.ok) return undefined
+    return JSON.parse(await res.text())
+  } catch {
+    return undefined
+  }
 }
 
 /** The account's embedded wallets, or undefined when the read fails (never an empty account). */
@@ -1124,7 +1143,7 @@ const ACTION_TOOLS: ReadonlyArray<[string, string]> = [
   ["transfer", "candle_transfer"],
 ]
 
-const RESEARCH_TOOLS = [
+export const RESEARCH_TOOLS = [
   "candle_get_feed",
   "candle_resolve_token",
   "candle_get_market",
@@ -1135,6 +1154,11 @@ const RESEARCH_TOOLS = [
   "candle_signals",
   "candle_signal_catalog",
   "candle_preflight",
+  "candle_signal_records",
+  "candle_signal_record",
+  "candle_signal_scorecard",
+  "candle_recent_swaps",
+  "candle_live_flow",
 ]
 
 /** The actions the key's caps gate on the API (trade, launch, LP, perps and transfer routes). A swap is never capped. */
